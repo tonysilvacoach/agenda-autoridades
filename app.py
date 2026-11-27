@@ -283,4 +283,542 @@ def extrair_texto_docx(arquivo_bytes: bytes) -> str:
   return "\n".join(linhas)
 
 
-def extrair
+def extrair_texto_arquivo_enviado(arquivo_up) -> tuple[str, str]:
+  if arquivo_up is None:
+    return "", ""
+  nome = (arquivo_up.name or "").lower()
+  dados = arquivo_up.getvalue()
+  if not dados:
+    return "", "O arquivo enviado está vazio."
+  if nome.endswith(".pdf"):
+    texto = extrair_texto_pdf(dados)
+    if not texto.strip():
+      return "", (
+          "Não foi possível extrair texto desse PDF (pode ser um PDF"
+          " escaneado apenas como imagem)."
+      )
+    return texto, ""
+  if nome.endswith(".docx"):
+    texto = extrair_texto_docx(dados)
+    if not texto.strip():
+      return "", "Não foi possível encontrar texto ou tabela nesse Word (.docx)."
+    return texto, ""
+  if nome.endswith(".doc"):
+    return "", (
+        "Arquivos antigos '.doc' não são suportados diretamente. Salve como"
+        " '.docx' ou '.pdf' e envie novamente."
+    )
+  return "", "Formato não suportado. Envie um arquivo .pdf ou .docx."
+
+
+def extrair_cargo_e_autoridade(trecho: str) -> tuple[str, str]:
+  texto = trecho.strip(" -–—|;,")
+  if not texto:
+    return "", ""
+
+  padrao_titulo_nome = re.compile(
+      r"\b(Dr\.?|Dra\.?|Sgt\.?|Sargento|Ten\.?|Tenente|Cap\.?|Capitão|Capitao|Maj\.?|Major|Cel\.?|Coronel|Delegado\(a\)?|Delegado|Delegada|Promotor\(a\)?|Promotor|Promotora|Juiz\(a\)?|Juiz|Juíza|Diretor\(a\)?|Diretor|Diretora|Secretário\(a\)?|Secretario|Secretaria|Coordenador\(a\)?)\s+([A-ZÁÉÍÓÚÂÊÔÃÕÇ][a-záéíóúâêôãõç]+(?:\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇa-záéíóúâêôãõç]+){0,4})",
+      re.IGNORECASE,
+  )
+  match = padrao_titulo_nome.search(texto)
+  if match:
+    cargo = match.group(1).strip()
+    autoridade = match.group(2).strip()
+    return cargo, autoridade
+
+  if re.match(
+      r"^(Diretor|Diretora|Delegado|Delegada|Promotor|Promotora|Juiz|Juíza|Coordenador|Secretário|Secretario)\b",
+      texto,
+      re.IGNORECASE,
+  ):
+    return texto, ""
+
+  return "", texto
+
+
+def separar_local_e_orgao(
+    texto_sem_contatos: str,
+) -> tuple[str, str, str, str, str]:
+  limpa = re.sub(
+      r"\b(e-?mail|contato|telefone|tel|ramal\s*n[º°o.]*\s*\d*)\s*:?",
+      "",
+      texto_sem_contatos,
+      flags=re.IGNORECASE,
+  )
+  limpa = limpa.replace("*", " ")
+
+  observacoes = []
+  for m_obs in re.finditer(r"\(([^)]+)\)", limpa):
+    conteudo_par = m_obs.group(1).strip()
+    if re.search(
+        r"(enviar|ofício|oficio|agênc|agenc|nº|no\b|assunto|e-?mail|ramal|whatsapp|plantão|plantao)",
+        conteudo_par,
+        re.IGNORECASE,
+    ):
+      observacoes.append(conteudo_par)
+
+  limpa = re.sub(r"\([^)]*\)", " ", limpa)
+  limpa = re.sub(r"\s{2,}", " ", limpa).strip(" -–—|;,")
+
+  partes = [
+      p.strip(" -–—|;,")
+      for p in re.split(r"\s+[-–—|;]+\s+", limpa)
+      if p.strip(" -–—|;,")
+  ]
+
+  orgao_base = partes[0] if len(partes) >= 1 else limpa
+  resto_partes = partes[1:] if len(partes) >= 2 else []
+
+  locais = []
+  outros = []
+
+  padrao_endereco = re.compile(
+      r"\b(Fórum\s+de\b|Forum\s+de\b|Rua\b|Av\.?|Avenida\b|Qd\.?|Quadra\b|Lt\.?|Lote\b|Setor\b|Centro\b|Parque\b|Rod\.?|Rodovia\b|BR-\d+|GO-\d+|MG-\d+|DF-\d+|BA-\d+|CEP)\b",
+      re.IGNORECASE,
+  )
+  padrao_cidade_uf = re.compile(
+      r"\b([A-ZÁÉÍÓÚÂÊÔÃÕÇa-zàéíóúâêôãõç]+(?:\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇa-zàéíóúâêôãõç]+){0,3})\s*[/\-]\s*(GO|MG|DF|BA|TO|MT|MS|SP|RJ|RS|PR|SC)\b",
+      re.IGNORECASE,
+  )
+
+  m_forum_colado = re.search(
+      r"\s+(Fórum\s+de\s+[^\s]+(?:\s+[^\s]+){0,3})$",
+      orgao_base,
+      re.IGNORECASE,
+  )
+  if m_forum_colado:
+    locais.append(m_forum_colado.group(1).strip())
+    orgao_base = orgao_base[: m_forum_colado.start()].strip()
+
+  m_uf_fim = re.search(
+      r"\b([A-ZÁÉÍÓÚÂÊÔÃÕÇa-zàéíóúâêôãõç-]+)\s*[/\-]\s*(GO|MG|DF|BA|TO|MT|MS|SP|RJ|RS|PR|SC)\b$",
+      orgao_base,
+      re.IGNORECASE,
+  )
+  if m_uf_fim:
+    locais.append(m_uf_fim.group(0).strip())
+
+  for p in resto_partes:
+    if padrao_endereco.search(p) or padrao_cidade_uf.search(p):
+      locais.append(p)
+    else:
+      outros.append(p)
+
+  cargo = ""
+  autoridade = ""
+  for item in outros:
+    c, a = extrair_cargo_e_autoridade(item)
+    if c and not cargo:
+      cargo = c
+    if a and not autoridade:
+      autoridade = a
+    elif not c and not a and not autoridade:
+      autoridade = item
+
+  if not autoridade and not cargo:
+    c_base, a_base = extrair_cargo_e_autoridade(orgao_base)
+    if c_base and a_base:
+      cargo = c_base
+      autoridade = a_base
+
+  endereco_final = " | ".join(dict.fromkeys(locais))
+  obs_final = " | ".join(dict.fromkeys(observacoes))
+  return orgao_base, cargo, autoridade, endereco_final, obs_final
+
+
+def organizar_e_limpar_lista(texto_bruto: str) -> list:
+  linhas_raw = [l.strip() for l in texto_bruto.splitlines() if l.strip()]
+  linhas_unidas = []
+
+  regex_email = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+  regex_telefone = re.compile(
+      r"(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?\d{4,5}-?\d{4}"
+  )
+  regex_inicio_local = re.compile(
+      r"^(?:Endere[çc]o|Local|Rua|Av\.?|Avenida|Qd\.?|Quadra|Lt\.?|Lote|Setor|Centro|CEP|F[óo]rum\s+de)\b",
+      re.IGNORECASE,
+  )
+  regex_inicio_contato = re.compile(
+      r"^(?:Tel(?:efone)?|Fone|WhatsApp|E-?mail|Ramal|Contato)\b",
+      re.IGNORECASE,
+  )
+
+  for linha in linhas_raw:
+    if (
+        linha.lower().startswith("destinatário:")
+        or linha.lower().startswith("destinatario:")
+        or linha in ("*", "-", "•")
+    ):
+      continue
+
+    limpa_teste = regex_email.sub("", linha)
+    limpa_teste = regex_telefone.sub("", limpa_teste)
+    limpa_teste = re.sub(
+        r"\b(?:tel|telefone|fone|whatsapp|e-?mail|ramal|cep|contato)\b[:\s-]*",
+        "",
+        limpa_teste,
+        flags=re.IGNORECASE,
+    )
+    limpa_teste = limpa_teste.replace("*", "").strip(" -:|;/•")
+
+    eh_continuacao = bool(linhas_unidas) and (
+        not limpa_teste
+        or bool(regex_inicio_local.match(linha))
+        or bool(regex_inicio_contato.match(linha))
+    )
+
+    if eh_continuacao:
+      linhas_unidas[-1] += " | " + linha
+    else:
+      linhas_unidas.append(linha)
+
+  novas_linhas = []
+
+  for linha in linhas_unidas:
+    emails = regex_email.findall(linha)
+    email_str = ", ".join(dict.fromkeys(emails))
+    sem_email = regex_email.sub("", linha)
+
+    telefones = regex_telefone.findall(sem_email)
+    tel_str = " / ".join(dict.fromkeys([t.strip() for t in telefones]))
+    sem_tel = regex_telefone.sub("", sem_email)
+
+    orgao, cargo, autoridade, endereco, obs = separar_local_e_orgao(sem_tel)
+
+    if orgao or email_str or tel_str:
+      novas_linhas.append([
+          True,
+          orgao,
+          cargo,
+          autoridade,
+          tel_str,
+          email_str,
+          endereco,
+          obs,
+      ])
+
+  return novas_linhas
+
+
+def verificar_duplicados(
+    linhas_df: pd.DataFrame, df_existente: pd.DataFrame
+) -> list:
+  if df_existente.empty or linhas_df.empty:
+    return []
+  duplicados = []
+  for idx, r in linhas_df.iterrows():
+    org_n = normalizar_busca(r.get("Órgão / Instituição", ""))
+    mail_n = normalizar_busca(r.get("E-mail Institucional", ""))
+    tel_n = re.sub(r"\D", "", str(r.get("Telefone / WhatsApp", "")))
+
+    for _, ex in df_existente.iterrows():
+      org_ex = normalizar_busca(ex.get("Órgão / Instituição", ""))
+      mail_ex = normalizar_busca(ex.get("E-mail Institucional", ""))
+      tel_ex = re.sub(r"\D", "", str(ex.get("Telefone / WhatsApp", "")))
+
+      mesmo_org = bool(org_n and org_ex and org_n == org_ex)
+      mesmo_mail = bool(mail_n and mail_ex and mail_n in mail_ex)
+      mesmo_tel = bool(tel_n and tel_ex and len(tel_n) >= 8 and tel_n in tel_ex)
+
+      if (mesmo_org and (mesmo_mail or mesmo_tel)) or (mesmo_mail and mesmo_tel):
+        duplicados.append(
+            f"Linha {idx + 1}: {r.get('Órgão / Instituição', '')}"
+        )
+        break
+  return duplicados
+
+
+def limpar_busca_callback():
+  st.session_state["busca_termo"] = ""
+
+
+df_base = carregar_dados()
+
+aba_consulta, aba_alimentador, aba_editar = st.tabs([
+    "🔍 Triagem e Consulta Rápida",
+    "⚡ Téo — Alimentador de Endereços e Contatos",
+    "✏️ Editar Registro",
+])
+
+with aba_consulta:
+  if not df_base.empty:
+    if "busca_termo" not in st.session_state:
+      st.session_state["busca_termo"] = ""
+
+    col_busca, col_limpar = st.columns([5, 1])
+    with col_busca:
+      termo = st.text_input(
+          "🔍 Pesquisar Órgão, Autoridade, Cargo ou Local:",
+          key="busca_termo",
+          placeholder="Ex: forum, 3a vara, luziania, delegacia...",
+      )
+    with col_limpar:
+      st.write("")
+      st.write("")
+      st.button("🧹 Limpar", on_click=limpar_busca_callback)
+
+    if termo:
+      mask = df_base.apply(lambda row: corresponde_busca(row, termo), axis=1)
+      df_filtrado = df_base[mask]
+    else:
+      df_filtrado = df_base
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Registros encontrados", len(df_filtrado))
+    m2.metric(
+        "Com e-mail",
+        int((df_filtrado["E-mail Institucional"] != "").sum()),
+    )
+    m3.metric(
+        "Com telefone",
+        int((df_filtrado["Telefone / WhatsApp"] != "").sum()),
+    )
+    m4.metric(
+        "Com local/endereço",
+        int((df_filtrado["Endereço / Local"] != "").sum()),
+    )
+
+    st.markdown("---")
+
+    for pos, (_, row) in enumerate(df_filtrado.iterrows()):
+      orgao = limpar_valor(row.get("Órgão / Instituição", ""))
+      cargo = limpar_valor(row.get("Cargo / Função", ""))
+      autoridade = limpar_valor(row.get("Nome da Autoridade", ""))
+      telefone = limpar_valor(row.get("Telefone / WhatsApp", ""))
+      email = limpar_valor(row.get("E-mail Institucional", ""))
+      endereco = limpar_valor(row.get("Endereço / Local", ""))
+      obs = limpar_valor(row.get("Observações", ""))
+      wa_link = montar_link_whatsapp(telefone)
+
+      with st.container(border=True):
+        st.subheader(f"🏢 {orgao}")
+
+        if cargo and autoridade:
+          st.write(f"**Cargo/Setor:** {cargo} — *{autoridade}*")
+        elif autoridade:
+          st.write(f"**Referência/Autoridade:** *{autoridade}*")
+        elif cargo:
+          st.write(f"**Cargo/Setor:** {cargo}")
+
+        if endereco:
+          st.write(f"📍 **Local:** {endereco}")
+
+        col1, col2 = st.columns(2)
+        with col1:
+          if telefone:
+            if wa_link:
+              st.markdown(
+                  f"📞 **Telefone:** {telefone} • [💬 WhatsApp]({wa_link})"
+              )
+            else:
+              st.write(f"📞 **Telefone:** {telefone}")
+        with col2:
+          if email:
+            st.markdown(f"✉️ **E-mail:** [{email}](mailto:{email})")
+
+        if obs:
+          st.info(f"💡 **Observações:** {obs}")
+
+        with st.expander(f"📋 Copiar contato rápido #{pos + 1}"):
+          st.code(formatar_contato_copiar(row), language="text")
+  else:
+    st.info("Nenhum registro carregado no momento.")
+
+with aba_alimentador:
+  st.subheader("⚡ Téo — Triar Lista, PDF ou Word e Gravar na Planilha")
+  if verificar_acesso_admin("alimentador"):
+    st.markdown(
+        "Envie um arquivo **PDF** ou **Word (.docx)**, ou cole a lista bruta"
+        " abaixo. O **Téo** extrai o texto, organiza os campos e monta uma"
+        " tabela editável antes de gravar."
+    )
+
+    arquivo_doc = st.file_uploader(
+        "📎 Subir arquivo PDF ou Word (.docx):",
+        type=["pdf", "docx"],
+        key="upload_doc_teo",
+    )
+    texto_entrada = st.text_area(
+        "Ou cole sua lista aqui (também serve para revisar o texto extraído):",
+        height=180,
+        key="texto_bruto_teo",
+    )
+
+    if st.button("🧪 Téo: Preparar e Conferir Lista", type="primary"):
+      try:
+        texto_combinado = []
+        if arquivo_doc is not None:
+          texto_arq, erro_arq = extrair_texto_arquivo_enviado(arquivo_doc)
+          if erro_arq:
+            st.warning(erro_arq)
+          elif texto_arq.strip():
+            texto_combinado.append(texto_arq)
+
+        if texto_entrada and texto_entrada.strip():
+          texto_combinado.append(texto_entrada.strip())
+
+        texto_final = "\n".join(texto_combinado).strip()
+        if texto_final:
+          linhas_preparadas = organizar_e_limpar_lista(texto_final)
+          if linhas_preparadas:
+            df_prev = pd.DataFrame(
+                linhas_preparadas,
+                columns=["Gravar?"] + COLUNAS_OFICIAIS,
+            )
+            st.session_state["teo_previa_df"] = df_prev
+          else:
+            st.warning(
+                "Não foi possível identificar registros válidos no conteúdo"
+                " informado."
+            )
+        else:
+          st.warning(
+              "Envie um arquivo PDF/Word ou cole uma lista antes de clicar no"
+              " botão."
+          )
+      except Exception as e:
+        st.error(f"Erro ao processar entrada: {type(e).__name__}: {e}")
+        st.code(traceback.format_exc(), language="text")
+
+    if "teo_previa_df" in st.session_state and not st.session_state[
+        "teo_previa_df"
+    ].empty:
+      duplicados = verificar_duplicados(
+          st.session_state["teo_previa_df"], df_base
+      )
+      if duplicados:
+        st.warning(
+            "⚠️ Possíveis registros já existentes na planilha: "
+            + "; ".join(duplicados)
+        )
+
+      st.markdown(
+          "**Pré-visualização editável** (você pode ajustar qualquer campo ou"
+          " desmarcar `Gravar?` antes de salvar):"
+      )
+      df_editado = st.data_editor(
+          st.session_state["teo_previa_df"],
+          use_container_width=True,
+          hide_index=True,
+          num_rows="dynamic",
+          key="editor_previa_teo",
+      )
+
+      if st.button("✅ Confirmar e Gravar Linhas Marcadas na Planilha"):
+        with st.spinner("Gravando registros selecionados no Google Sheets..."):
+          try:
+            linhas_para_gravar = []
+            for _, r in df_editado.iterrows():
+              if bool(r.get("Gravar?", True)):
+                linha_vals = [
+                    limpar_valor(r.get(c, "")) for c in COLUNAS_OFICIAIS
+                ]
+                if any(linha_vals):
+                  linhas_para_gravar.append(linha_vals)
+
+            if not linhas_para_gravar:
+              st.warning("Nenhuma linha marcada para gravação.")
+            else:
+              aba_sheet = conectar_planilha()
+              aba_sheet.append_rows(
+                  linhas_para_gravar, value_input_option="USER_ENTERED"
+              )
+              st.cache_data.clear()
+              del st.session_state["teo_previa_df"]
+              st.success(
+                  f"✅ Pronto! {len(linhas_para_gravar)} registro(s) gravado(s)"
+                  " diretamente na planilha!"
+              )
+              st.rerun()
+          except Exception as e:
+            st.error(f"Erro ao gravar na planilha: {type(e).__name__}: {e}")
+            st.code(traceback.format_exc(), language="text")
+
+with aba_editar:
+  st.subheader("✏️ Editar Registro Existente na Planilha")
+  if verificar_acesso_admin("editar"):
+    if df_base.empty:
+      st.info("Nenhum registro disponível para edição.")
+    else:
+      opcoes_reg = {
+          f"Linha {int(r['_linha_sheet'])} — {r['Órgão / Instituição']}"
+          + (
+              f" ({r['E-mail Institucional']})"
+              if r["E-mail Institucional"]
+              else ""
+          ): int(r["_linha_sheet"])
+          for _, r in df_base.iterrows()
+      }
+      escolha_label = st.selectbox(
+          "Selecione o registro para editar:", list(opcoes_reg.keys())
+      )
+      linha_alvo = opcoes_reg[escolha_label]
+      registro_atual = df_base[df_base["_linha_sheet"] == linha_alvo].iloc[0]
+
+      with st.form("form_editar_registro"):
+        novo_orgao = st.text_input(
+            "Órgão / Instituição", value=registro_atual["Órgão / Instituição"]
+        )
+        col_e1, col_e2 = st.columns(2)
+        with col_e1:
+          novo_cargo = st.text_input(
+              "Cargo / Função", value=registro_atual["Cargo / Função"]
+          )
+          novo_tel = st.text_input(
+              "Telefone / WhatsApp", value=registro_atual["Telefone / WhatsApp"]
+          )
+        with col_e2:
+          novo_aut = st.text_input(
+              "Nome da Autoridade", value=registro_atual["Nome da Autoridade"]
+          )
+          novo_mail = st.text_input(
+              "E-mail Institucional",
+              value=registro_atual["E-mail Institucional"],
+          )
+
+        novo_end = st.text_input(
+            "Endereço / Local", value=registro_atual["Endereço / Local"]
+        )
+        nova_obs = st.text_area(
+            "Observações", value=registro_atual["Observações"], height=80
+        )
+
+        salvar_edicao = st.form_submit_button(
+            "💾 Salvar Alterações na Planilha", type="primary"
+        )
+
+      if salvar_edicao:
+        with st.spinner("Atualizando linha no Google Sheets..."):
+          try:
+            aba_sheet = conectar_planilha()
+            valores_atualizados = [
+                novo_orgao.strip(),
+                novo_cargo.strip(),
+                novo_aut.strip(),
+                novo_tel.strip(),
+                novo_mail.strip(),
+                novo_end.strip(),
+                nova_obs.strip(),
+            ]
+            aba_sheet.update(
+                f"A{linha_alvo}:G{linha_alvo}",
+                [valores_atualizados],
+                value_input_option="USER_ENTERED",
+            )
+            st.cache_data.clear()
+            st.success(
+                f"✅ Registro da linha {linha_alvo} atualizado com sucesso!"
+            )
+            st.rerun()
+          except Exception as e:
+            st.error(f"Erro ao atualizar registro: {type(e).__name__}: {e}")
+            st.code(traceback.format_exc(), language="text")
+
+st.markdown(
+    """
+    <div class="teo-footer">
+        Criado por Nilton R Silva • Téo — Triagem e Endereços Oficiais
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
