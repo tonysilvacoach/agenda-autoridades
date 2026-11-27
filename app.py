@@ -1,10 +1,13 @@
 import difflib
+import io
 import json
 import re
 import traceback
 import unicodedata
+from docx import Document
 import gspread
 import pandas as pd
+from pypdf import PdfReader
 import streamlit as st
 
 st.set_page_config(
@@ -115,8 +118,13 @@ def verificar_acesso_admin(chave_prefixo: str) -> bool:
 
 
 def limpar_valor(val) -> str:
-  if val is None or pd.isna(val):
+  if val is None:
     return ""
+  try:
+    if pd.isna(val):
+      return ""
+  except Exception:
+    pass
   s = str(val).strip()
   return "" if s.lower() == "nan" else s
 
@@ -205,6 +213,10 @@ def formatar_contato_copiar(row: pd.Series) -> str:
 
 
 def conectar_planilha():
+  if "gcp_json" not in st.secrets:
+    raise RuntimeError(
+        "Chave 'gcp_json' não encontrada em Secrets do Streamlit."
+    )
   raw_secret = st.secrets["gcp_json"]
   if isinstance(raw_secret, str):
     credenciais_dict = json.loads(raw_secret)
@@ -227,16 +239,76 @@ def conectar_planilha():
 def carregar_dados():
   try:
     df = pd.read_csv(SHEET_URL, skiprows=4)
+    df.columns = [str(c).strip() for c in df.columns]
+    if "Órgão / Instituição" not in df.columns and len(df.columns) > 0:
+      df = df.rename(columns={df.columns[0]: "Órgão / Instituição"})
     df["_linha_sheet"] = df.index + HEADER_ROW_INDEX + 1
     df = df.dropna(subset=["Órgão / Instituição"]).copy()
     for col in COLUNAS_OFICIAIS:
       if col not in df.columns:
         df[col] = ""
       df[col] = df[col].apply(limpar_valor)
+    df = df[df["Órgão / Instituição"] != ""].copy()
     return df
   except Exception as e:
     st.error(f"Erro ao carregar dados: {e}")
-    return pd.DataFrame()
+    return pd.DataFrame(columns=COLUNAS_OFICIAIS)
+
+
+def extrair_texto_pdf(arquivo_bytes: bytes) -> str:
+  reader = PdfReader(io.BytesIO(arquivo_bytes))
+  partes = []
+  for page in reader.pages:
+    txt = page.extract_text() or ""
+    if txt.strip():
+      partes.append(txt)
+  return "\n".join(partes)
+
+
+def extrair_texto_docx(arquivo_bytes: bytes) -> str:
+  doc = Document(io.BytesIO(arquivo_bytes))
+  linhas = []
+  for p in doc.paragraphs:
+    if p.text and p.text.strip():
+      linhas.append(p.text.strip())
+  for tabela in doc.tables:
+    for row in tabela.rows:
+      celulas = [
+          limpar_valor(cell.text)
+          for cell in row.cells
+          if limpar_valor(cell.text)
+      ]
+      if celulas:
+        linhas.append(" | ".join(dict.fromkeys(celulas)))
+  return "\n".join(linhas)
+
+
+def extrair_texto_arquivo_enviado(arquivo_up) -> tuple[str, str]:
+  if arquivo_up is None:
+    return "", ""
+  nome = (arquivo_up.name or "").lower()
+  dados = arquivo_up.getvalue()
+  if not dados:
+    return "", "O arquivo enviado está vazio."
+  if nome.endswith(".pdf"):
+    texto = extrair_texto_pdf(dados)
+    if not texto.strip():
+      return "", (
+          "Não foi possível extrair texto desse PDF (pode ser um PDF"
+          " escaneado apenas como imagem)."
+      )
+    return texto, ""
+  if nome.endswith(".docx"):
+    texto = extrair_texto_docx(dados)
+    if not texto.strip():
+      return "", "Não foi possível encontrar texto ou tabela nesse Word (.docx)."
+    return texto, ""
+  if nome.endswith(".doc"):
+    return "", (
+        "Arquivos antigos '.doc' não são suportados diretamente. Salve como"
+        " '.docx' ou '.pdf' e envie novamente."
+    )
+  return "", "Formato não suportado. Envie um arquivo .pdf ou .docx."
 
 
 def extrair_cargo_e_autoridade(trecho: str) -> tuple[str, str]:
@@ -301,7 +373,7 @@ def separar_local_e_orgao(
   outros = []
 
   padrao_endereco = re.compile(
-      r"\b(Fórum\s+de\b|Forum\s+de\b|Rua\b|Av\.?|Avenida\b|Qd\.?|Quadra\b|Lt\.?|Lote\b|Setor\b|Centro\b|Parque\b|Rod\.?|Rodovia\b|BR-\d+|GO-\d+|MG-\d+|DF-\d+|BA-\d+)\b",
+      r"\b(Fórum\s+de\b|Forum\s+de\b|Rua\b|Av\.?|Avenida\b|Qd\.?|Quadra\b|Lt\.?|Lote\b|Setor\b|Centro\b|Parque\b|Rod\.?|Rodovia\b|BR-\d+|GO-\d+|MG-\d+|DF-\d+|BA-\d+|CEP)\b",
       re.IGNORECASE,
   )
   padrao_cidade_uf = re.compile(
@@ -525,31 +597,64 @@ with aba_consulta:
 
         with st.expander(f"📋 Copiar contato rápido #{pos + 1}"):
           st.code(formatar_contato_copiar(row), language="text")
+  else:
+    st.info("Nenhum registro carregado no momento.")
 
 with aba_alimentador:
-  st.subheader("⚡ Téo — Triar Lista, Conferir e Gravar na Planilha")
+  st.subheader("⚡ Téo — Triar Lista, PDF ou Word e Gravar na Planilha")
   if verificar_acesso_admin("alimentador"):
     st.markdown(
-        "Cole a lista bruta abaixo. O **Téo** limpa asteriscos, junta e-mails"
-        " soltos, separa órgão, cargo/autoridade, local e observações, e monta"
-        " uma tabela editável antes de gravar."
+        "Envie um arquivo **PDF** ou **Word (.docx)**, ou cole a lista"
+        " bruta abaixo. O **Téo** extrai o texto, organiza os campos e"
+        " monta uma tabela editável antes de gravar."
     )
 
-    texto_entrada = st.text_area("Cole sua lista aqui:", height=200)
+    arquivo_doc = st.file_uploader(
+        "📎 Subir arquivo PDF ou Word (.docx):",
+        type=["pdf", "docx"],
+        key="upload_doc_teo",
+    )
+    texto_entrada = st.text_area(
+        "Ou cole sua lista aqui (também serve para revisar o texto extraído):",
+        height=180,
+        key="texto_bruto_teo",
+    )
 
     if st.button("🧪 Téo: Preparar e Conferir Lista", type="primary"):
-      if texto_entrada.strip():
-        linhas_preparadas = organizar_e_limpar_lista(texto_entrada)
-        if linhas_preparadas:
-          df_prev = pd.DataFrame(
-              linhas_preparadas,
-              columns=["Gravar?"] + COLUNAS_OFICIAIS,
-          )
-          st.session_state["teo_previa_df"] = df_prev
+      try:
+        texto_combinado = []
+        if arquivo_doc is not None:
+          texto_arq, erro_arq = extrair_texto_arquivo_enviado(arquivo_doc)
+          if erro_arq:
+            st.warning(erro_arq)
+          elif texto_arq.strip():
+            texto_combinado.append(texto_arq)
+
+        if texto_entrada and texto_entrada.strip():
+          texto_combinado.append(texto_entrada.strip())
+
+        texto_final = "\n".join(texto_combinado).strip()
+        if texto_final:
+          linhas_preparadas = organizar_e_limpar_lista(texto_final)
+          if linhas_preparadas:
+            df_prev = pd.DataFrame(
+                linhas_preparadas,
+                columns=["Gravar?"] + COLUNAS_OFICIAIS,
+            )
+            st.session_state["teo_previa_df"] = df_prev
+          else:
+            st.warning(
+                "Não foi possível identificar registros válidos no conteúdo"
+                " informado."
+            )
         else:
-          st.warning("Não foi possível identificar registros válidos na lista.")
-      else:
-        st.warning("Cole uma lista antes de clicar no botão.")
+          st.warning(
+              "Envie um arquivo PDF/Word ou cole uma lista antes de clicar no"
+              " botão."
+          )
+      except Exception as e:
+        st.error(f"Erro ao processar entrada: {type(e).__name__}: {e}")
+        st.code(traceback.format_exc(), language="text")
 
     if "teo_previa_df" in st.session_state and not st.session_state[
         "teo_previa_df"
@@ -564,8 +669,8 @@ with aba_alimentador:
         )
 
       st.markdown(
-          "**Pré-visualização editável** (você pode ajustar qualquer campo ou"
-          " desmarcar `Gravar?` antes de salvar):"
+          "**Pré-visualização editável** (você pode ajustar qualquer campo"
+          " ou desmarcar `Gravar?` antes de salvar):"
       )
       df_editado = st.data_editor(
           st.session_state["teo_previa_df"],
@@ -576,7 +681,9 @@ with aba_alimentador:
       )
 
       if st.button("✅ Confirmar e Gravar Linhas Marcadas na Planilha"):
-        with st.spinner("Gravando registros selecionados no Google Sheets..."):
+        with st.spinner(
+            "Gravando registros selecionados no Google Sheets..."
+        ):
           try:
             linhas_para_gravar = []
             for _, r in df_editado.iterrows():
@@ -597,8 +704,8 @@ with aba_alimentador:
               st.cache_data.clear()
               del st.session_state["teo_previa_df"]
               st.success(
-                  f"✅ Pronto! {len(linhas_para_gravar)} registro(s) gravado(s)"
-                  " diretamente na planilha!"
+                  f"✅ Pronto! {len(linhas_para_gravar)} registro(s)"
+                  " gravado(s) diretamente na planilha!"
               )
               st.rerun()
           except Exception as e:
@@ -628,7 +735,8 @@ with aba_editar:
 
       with st.form("form_editar_registro"):
         novo_orgao = st.text_input(
-            "Órgão / Instituição", value=registro_atual["Órgão / Instituição"]
+            "Órgão / Instituição",
+            value=registro_atual["Órgão / Instituição"],
         )
         col_e1, col_e2 = st.columns(2)
         with col_e1:
@@ -636,11 +744,13 @@ with aba_editar:
               "Cargo / Função", value=registro_atual["Cargo / Função"]
           )
           novo_tel = st.text_input(
-              "Telefone / WhatsApp", value=registro_atual["Telefone / WhatsApp"]
+              "Telefone / WhatsApp",
+              value=registro_atual["Telefone / WhatsApp"],
           )
         with col_e2:
           novo_aut = st.text_input(
-              "Nome da Autoridade", value=registro_atual["Nome da Autoridade"]
+              "Nome da Autoridade",
+              value=registro_atual["Nome da Autoridade"],
           )
           novo_mail = st.text_input(
               "E-mail Institucional",
