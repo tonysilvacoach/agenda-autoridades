@@ -1312,81 +1312,122 @@ with aba_editar:
       with sub_duplicados:
         st.markdown(
             "Rastreia contatos com o mesmo **e-mail**, **telefone** ou"
-            " **órgão/autoridade** na planilha. Por padrão, apenas a 2ª"
-            " ocorrência em diante vem marcada em `Apagar?` para você manter o"
-            " primeiro registro."
+            " **órgão/autoridade** na planilha. O modo automático mantém"
+            " sempre o **1º registro** de cada grupo e exclui as cópias extras."
         )
 
-        if st.button("🔎 Rastrear Duplicados Agora", type="primary"):
-          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
-              df_base
-          )
-
-        if "teo_duplicados_df" not in st.session_state:
-          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
-              df_base
-          )
-
-        df_dup = st.session_state["teo_duplicados_df"]
-        if df_dup.empty:
-          st.success(
-              "✅ Nenhum contato duplicado encontrado. A base já está enxuta!"
-          )
-        else:
-          st.warning(
-              f"⚠️ Foram encontradas {len(df_dup)} linhas em grupos de possível"
-              " duplicidade."
-          )
-          df_dup_edit = st.data_editor(
-              df_dup,
-              use_container_width=True,
-              hide_index=True,
-              disabled=[
-                  "Grupo",
-                  "Linha Planilha",
-                  "Órgão / Instituição",
-                  "Nome da Autoridade",
-                  "Telefone / WhatsApp",
-                  "E-mail Institucional",
-                  "Endereço / Local",
-              ],
-              key="editor_duplicados_teo",
-          )
-
-          confirmar_lote = st.checkbox(
-              "Confirmo que desejo excluir da planilha todas as linhas marcadas"
-              " como Apagar?.",
-              key="conf_lote_dup",
-          )
-          if st.button(
-              "🗑️ Apagar Duplicados Marcados",
-              disabled=not confirmar_lote,
-          ):
-            linhas_apagar = [
-                int(r["Linha Planilha"])
-                for _, r in df_dup_edit.iterrows()
-                if bool(r.get("Apagar?", False))
-            ]
-            if not linhas_apagar:
-              st.warning("Nenhuma linha marcada em Apagar?.")
-            else:
-              with st.spinner("Removendo registros duplicados da planilha..."):
-                try:
+        st.markdown("### ⚡ Varredura e Limpeza Automática")
+        confirmar_auto = st.checkbox(
+            "Autorizo o Téo a varrer a planilha agora e excluir automaticamente"
+            " todas as cópias repetidas (mantendo o 1º registro de cada).",
+            key="conf_auto_dup",
+        )
+        if st.button(
+            "🧹 Varrer e Excluir Duplicados Automaticamente",
+            type="primary",
+            disabled=not confirmar_auto,
+        ):
+          with st.spinner("Varrendo a base e excluindo contatos repetidos..."):
+            try:
+              df_auto = rastrear_duplicados_na_base(df_base)
+              if df_auto.empty:
+                st.success(
+                    "✅ Nenhum contato repetido encontrado! A planilha já está"
+                    " limpa."
+                )
+              else:
+                linhas_auto_apagar = [
+                    int(r["Linha Planilha"])
+                    for _, r in df_auto.iterrows()
+                    if bool(r.get("Apagar?", False))
+                ]
+                if not linhas_auto_apagar:
+                  st.info("Nenhuma cópia extra identificada para exclusão.")
+                else:
                   aba_sheet = conectar_planilha()
-                  excluir_linhas_planilha(aba_sheet, linhas_apagar)
+                  excluir_linhas_planilha(aba_sheet, linhas_auto_apagar)
                   st.cache_data.clear()
                   if "teo_duplicados_df" in st.session_state:
                     del st.session_state["teo_duplicados_df"]
                   st.success(
-                      f"🗑️ {len(linhas_apagar)} linha(s) duplicada(s)"
-                      " removida(s) da planilha!"
+                      f"🧹 Limpeza automática concluída!"
+                      f" {len(linhas_auto_apagar)} contato(s) repetido(s)"
+                      " excluído(s) da planilha."
                   )
                   st.rerun()
-                except Exception as e:
-                  st.error(
-                      f"Erro ao apagar duplicados: {type(e).__name__}: {e}"
-                  )
-                  st.code(traceback.format_exc(), language="text")
+            except Exception as e:
+              st.error(
+                  f"Erro na limpeza automática: {type(e).__name__}: {e}"
+              )
+              st.code(traceback.format_exc(), language="text")
+
+        st.markdown("---")
+        st.markdown("### 🔎 Revisão Manual (opcional)")
+        if st.button("🔎 Apenas Rastrear e Mostrar Tabela"):
+          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
+              df_base
+          )
+
+        if "teo_duplicados_df" in st.session_state:
+          df_dup = st.session_state["teo_duplicados_df"]
+          if df_dup.empty:
+            st.success(
+                "✅ Nenhum contato duplicado encontrado. A base já está enxuta!"
+            )
+          else:
+            st.warning(
+                f"⚠️ Foram encontradas {len(df_dup)} linhas em grupos de"
+                " possível duplicidade."
+            )
+            df_dup_edit = st.data_editor(
+                df_dup,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[
+                    "Grupo",
+                    "Linha Planilha",
+                    "Órgão / Instituição",
+                    "Nome da Autoridade",
+                    "Telefone / WhatsApp",
+                    "E-mail Institucional",
+                    "Endereço / Local",
+                ],
+                key="editor_duplicados_teo",
+            )
+
+            confirmar_lote = st.checkbox(
+                "Confirmo que desejo excluir da planilha todas as linhas"
+                " marcadas como Apagar?.",
+                key="conf_lote_dup",
+            )
+            if st.button(
+                "🗑️ Apagar Duplicados Marcados",
+                disabled=not confirmar_lote,
+            ):
+              linhas_apagar = [
+                  int(r["Linha Planilha"])
+                  for _, r in df_dup_edit.iterrows()
+                  if bool(r.get("Apagar?", False))
+              ]
+              if not linhas_apagar:
+                st.warning("Nenhuma linha marcada em Apagar?.")
+              else:
+                with st.spinner("Removendo registros duplicados da planilha..."):
+                  try:
+                    aba_sheet = conectar_planilha()
+                    excluir_linhas_planilha(aba_sheet, linhas_apagar)
+                    st.cache_data.clear()
+                    del st.session_state["teo_duplicados_df"]
+                    st.success(
+                        f"🗑️ {len(linhas_apagar)} linha(s) duplicada(s)"
+                        " removida(s) da planilha!"
+                    )
+                    st.rerun()
+                  except Exception as e:
+                    st.error(
+                        f"Erro ao apagar duplicados: {type(e).__name__}: {e}"
+                    )
+                    st.code(traceback.format_exc(), language="text")
 
 st.markdown(
     """
