@@ -3,6 +3,7 @@ import io
 import json
 import math
 import re
+import time
 import traceback
 import unicodedata
 from docx import Document
@@ -684,19 +685,69 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
   )
 
   client = genai.Client(api_key=api_key)
-  response = client.models.generate_content(
-      model="gemini-3.5-flash-lite",
-      contents=[
-          types.Part.from_bytes(data=dados, mime_type=mime_type),
-          prompt,
-      ],
-      config=types.GenerateContentConfig(
-          response_mime_type="application/json",
-          temperature=0.1,
-      ),
-  )
+  modelos_tentativa = [
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+  ]
 
-  itens = json.loads(response.text)
+  response = None
+  ultimo_erro = None
+
+  for modelo_atual in modelos_tentativa:
+    for tentativa in range(2):
+      try:
+        response = client.models.generate_content(
+            model=modelo_atual,
+            contents=[
+                types.Part.from_bytes(data=dados, mime_type=mime_type),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        break
+      except Exception as e:
+        ultimo_erro = e
+        msg_erro = str(e)
+        if "404" in msg_erro or "NOT_FOUND" in msg_erro:
+          break
+        if (
+            "503" in msg_erro
+            or "UNAVAILABLE" in msg_erro
+            or "429" in msg_erro
+            or "RESOURCE_EXHAUSTED" in msg_erro
+        ):
+          if tentativa == 0:
+            time.sleep(3)
+            continue
+          break
+        raise
+    if response is not None:
+      break
+
+  if response is None:
+    msg_final = str(ultimo_erro) if ultimo_erro else ""
+    if "503" in msg_final or "UNAVAILABLE" in msg_final:
+      return [], (
+          "Os servidores da IA estão com alta demanda no momento (erro 503)."
+          " Aguarde 15 segundos e clique novamente em 'Preparar e Conferir"
+          " Lista'."
+      )
+    if "429" in msg_final or "RESOURCE_EXHAUSTED" in msg_final:
+      return [], (
+          "Limite temporário de requisições da API do Gemini atingido (erro"
+          " 429). Aguarde cerca de 1 minuto e tente novamente."
+      )
+    return [], f"Não foi possível ler a imagem no momento: {msg_final}"
+
+  texto_json = (response.text or "").strip()
+  if texto_json.startswith("```"):
+    texto_json = re.sub(r"^```(?:json)?\s*", "", texto_json)
+    texto_json = re.sub(r"\s*```$", "", texto_json)
+
+  itens = json.loads(texto_json)
   if isinstance(itens, dict):
     itens = [itens]
 
@@ -1208,11 +1259,6 @@ with aba_alimentador:
           st.warning(
               "Envie um arquivo PDF/Word/Imagem ou cole uma lista antes de"
               " clicar no botão."
-          )
-        else:
-          st.warning(
-              "Não foi possível identificar registros válidos no conteúdo"
-              " informado."
           )
       except Exception as e:
         st.error(f"Erro ao processar entrada: {type(e).__name__}: {e}")
