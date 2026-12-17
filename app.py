@@ -1385,4 +1385,60 @@ with aba_editar:
                 " contatos idênticos."
             )
             df_dup_edit = st.data_editor(
-                df
+                df_dup,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[
+                    "Grupo",
+                    "Linha Planilha",
+                    "Órgão / Instituição",
+                    "Nome da Autoridade",
+                    "Telefone / WhatsApp",
+                    "E-mail Institucional",
+                    "Endereço / Local",
+                ],
+                key="editor_duplicados_teo",
+            )
+
+            confirmar_lote = st.checkbox(
+                "Confirmo que desejo excluir da planilha todas as linhas"
+                " marcadas como Apagar?.",
+                key="conf_lote_dup",
+            )
+            if st.button(
+                "🗑️ Apagar Duplicados Marcados",
+                disabled=not confirmar_lote,
+            ):
+              linhas_apagar = [
+                  int(r["Linha Planilha"])
+                  for _, r in df_dup_edit.iterrows()
+                  if bool(r.get("Apagar?", False))
+              ]
+              if not linhas_apagar:
+                st.warning("Nenhuma linha marcada em Apagar?.")
+              else:
+                with st.spinner("Removendo registros idênticos da planilha..."):
+                  try:
+                    aba_sheet = conectar_planilha()
+                    excluir_linhas_planilha(aba_sheet, linhas_apagar)
+                    st.cache_data.clear()
+                    del st.session_state["teo_duplicados_df"]
+                    st.success(
+                        f"🗑️ {len(linhas_apagar)} linha(s) idêntica(s)"
+                        " removida(s) da planilha!"
+                    )
+                    st.rerun()
+                  except Exception as e:
+                    st.error(
+                        f"Erro ao apagar duplicados: {type(e).__name__}: {e}"
+                    )
+                    st.code(traceback.format_exc(), language="text")
+
+st.markdown(
+    """
+    <div class="teo-footer">
+        Criado por Nilton R Silva • Téo — Triagem e Endereços Oficiais
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
