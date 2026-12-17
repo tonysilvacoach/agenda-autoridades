@@ -3,3 +3,9 @@ pandas
 gspread
 pypdf
 python-docx
+streamlit
+pandas
+gspread
+pypdf
+python-docx
+google-genai
