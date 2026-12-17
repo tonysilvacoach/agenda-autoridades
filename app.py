@@ -146,7 +146,7 @@ st.markdown(
     <div class="teo-banner">
         <div class="teo-banner-tag">DIRETORIO &amp; TRIAGEM OFICIAL</div>
         <h2>🤖 Téo — Triagem e Endereços Oficiais</h2>
-        <p>Consulta rápida, triagem inteligente de listas, PDF e Word, e edição direta na base</p>
+        <p>Consulta rápida, triagem inteligente de listas, PDF e Word, rastreio de duplicados e edição direta</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -331,6 +331,13 @@ def conectar_planilha():
   return planilha.sheet1
 
 
+def excluir_linhas_planilha(aba_sheet, linhas_indices: list[int]):
+  # Exclui de baixo para cima para que os índices superiores não mudem durante a remoção.
+  for linha_num in sorted(set(int(x) for x in linhas_indices), reverse=True):
+    if linha_num >= HEADER_ROW_INDEX + 1:
+      aba_sheet.delete_rows(linha_num)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def carregar_dados():
   try:
@@ -356,6 +363,92 @@ def carregar_dados():
   except Exception as e:
     st.error(f"Erro ao carregar dados: {e}")
     return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_busca_norm"])
+
+
+def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
+  if df.empty or len(df) < 2:
+    return pd.DataFrame()
+
+  registros = []
+  for _, row in df.iterrows():
+    org_n = normalizar_busca(row.get("Órgão / Instituição", ""))
+    aut_n = normalizar_busca(row.get("Nome da Autoridade", ""))
+    mail_n = normalizar_busca(row.get("E-mail Institucional", ""))
+    tel_digitos = re.sub(r"\D", "", str(row.get("Telefone / WhatsApp", "")))
+    tel_key = tel_digitos[-8:] if len(tel_digitos) >= 8 else ""
+
+    chaves = []
+    if org_n and aut_n:
+      chaves.append(f"org_aut:{org_n}|{aut_n}")
+    elif org_n and mail_n:
+      chaves.append(f"org_mail:{org_n}|{mail_n}")
+    elif org_n and tel_key:
+      chaves.append(f"org_tel:{org_n}|{tel_key}")
+
+    if mail_n:
+      chaves.append(f"mail:{mail_n}")
+    if tel_key:
+      chaves.append(f"tel:{tel_key}")
+
+    registros.append({
+        "row": row,
+        "chaves": chaves,
+        "org_n": org_n,
+    })
+
+  # Agrupa por chaves exatas (e-mail, telefone ou combinação órgão + autoridade/contato)
+  mapa_grupo = {}
+  for idx_reg, item in enumerate(registros):
+    for ch in item["chaves"]:
+      mapa_grupo.setdefault(ch, []).append(idx_reg)
+
+  grupos_duplicados = [
+      indices for indices in mapa_grupo.values() if len(indices) > 1
+  ]
+  if not grupos_duplicados:
+    return pd.DataFrame()
+
+  # Une grupos que compartilham registros
+  visitados = set()
+  linhas_resultado = []
+  grupo_contador = 0
+
+  for inicio in sorted({i for grp in grupos_duplicados for i in grp}):
+    if inicio in visitados:
+      continue
+    pilha = [inicio]
+    componente = set()
+    while pilha:
+      atual = pilha.pop()
+      if atual in componente:
+        continue
+      componente.add(atual)
+      for grp in grupos_duplicados:
+        if atual in grp:
+          for viz in grp:
+            if viz not in componente:
+              pilha.append(viz)
+
+    visitados.update(componente)
+    grupo_contador += 1
+    ordenados = sorted(componente)
+
+    # Marca por padrão a partir do 2º registro do grupo para facilitar limpeza rápida
+    for pos_no_grupo, idx_reg in enumerate(ordenados):
+      r = registros[idx_reg]["row"]
+      sugestao_apagar = pos_no_grupo > 0
+      linhas_resultado.append({
+          "Apagar?": sugestao_apagar,
+          "Grupo": f"Duplicado #{grupo_contador}",
+          "Linha Planilha": int(r["_linha_sheet"]),
+          "Órgão / Instituição": r["Órgão / Instituição"],
+          "Nome da Autoridade": r["Nome da Autoridade"],
+          "Telefone / WhatsApp": r["Telefone / WhatsApp"],
+          "E-mail Institucional": r["E-mail Institucional"],
+          "Endereço / Local": r["Endereço / Local"],
+      })
+
+  return pd.DataFrame(linhas_resultado)
 
 
 def extrair_texto_pdf(arquivo_bytes: bytes) -> str:
@@ -644,7 +737,7 @@ df_base = carregar_dados()
 aba_consulta, aba_alimentador, aba_editar = st.tabs([
     "🔍 Triagem e Consulta Rápida",
     "⚡ Téo — Alimentador de Endereços e Contatos",
-    "✏️ Editar Registro",
+    "✏️ Editar, Excluir e Duplicados",
 ])
 
 with aba_consulta:
@@ -889,84 +982,197 @@ with aba_alimentador:
             st.code(traceback.format_exc(), language="text")
 
 with aba_editar:
-  st.subheader("✏️ Editar Registro Existente na Planilha")
+  st.subheader("✏️ Editar, Excluir e Rastrear Duplicados")
   if verificar_acesso_admin("editar"):
     if df_base.empty:
-      st.info("Nenhum registro disponível para edição.")
+      st.info("Nenhum registro disponível na planilha.")
     else:
-      opcoes_reg = {
-          f"Linha {int(r['_linha_sheet'])} — {r['Órgão / Instituição']}"
-          + (
-              f" ({r['E-mail Institucional']})"
-              if r["E-mail Institucional"]
-              else ""
-          ): int(r["_linha_sheet"])
-          for _, r in df_base.iterrows()
-      }
-      escolha_label = st.selectbox(
-          "Selecione o registro para editar:", list(opcoes_reg.keys())
-      )
-      linha_alvo = opcoes_reg[escolha_label]
-      registro_atual = df_base[df_base["_linha_sheet"] == linha_alvo].iloc[0]
+      sub_edicao, sub_duplicados = st.tabs([
+          "📝 Editar ou Excluir Registro",
+          "🔎 Rastrear e Apagar Duplicados",
+      ])
 
-      with st.form("form_editar_registro"):
-        novo_orgao = st.text_input(
-            "Órgão / Instituição", value=registro_atual["Órgão / Instituição"]
+      with sub_edicao:
+        opcoes_reg = {
+            f"Linha {int(r['_linha_sheet'])} — {r['Órgão / Instituição']}"
+            + (
+                f" ({r['E-mail Institucional']})"
+                if r["E-mail Institucional"]
+                else ""
+            ): int(r["_linha_sheet"])
+            for _, r in df_base.iterrows()
+        }
+        escolha_label = st.selectbox(
+            "Selecione o registro:", list(opcoes_reg.keys())
         )
-        col_e1, col_e2 = st.columns(2)
-        with col_e1:
-          novo_cargo = st.text_input(
-              "Cargo / Função", value=registro_atual["Cargo / Função"]
+        linha_alvo = opcoes_reg[escolha_label]
+        registro_atual = df_base[df_base["_linha_sheet"] == linha_alvo].iloc[0]
+
+        with st.form("form_editar_registro"):
+          novo_orgao = st.text_input(
+              "Órgão / Instituição",
+              value=registro_atual["Órgão / Instituição"],
           )
-          novo_tel = st.text_input(
-              "Telefone / WhatsApp", value=registro_atual["Telefone / WhatsApp"]
+          col_e1, col_e2 = st.columns(2)
+          with col_e1:
+            novo_cargo = st.text_input(
+                "Cargo / Função", value=registro_atual["Cargo / Função"]
+            )
+            novo_tel = st.text_input(
+                "Telefone / WhatsApp",
+                value=registro_atual["Telefone / WhatsApp"],
+            )
+          with col_e2:
+            novo_aut = st.text_input(
+                "Nome da Autoridade",
+                value=registro_atual["Nome da Autoridade"],
+            )
+            novo_mail = st.text_input(
+                "E-mail Institucional",
+                value=registro_atual["E-mail Institucional"],
+            )
+
+          novo_end = st.text_input(
+              "Endereço / Local", value=registro_atual["Endereço / Local"]
           )
-        with col_e2:
-          novo_aut = st.text_input(
-              "Nome da Autoridade", value=registro_atual["Nome da Autoridade"]
-          )
-          novo_mail = st.text_input(
-              "E-mail Institucional",
-              value=registro_atual["E-mail Institucional"],
+          nova_obs = st.text_area(
+              "Observações", value=registro_atual["Observações"], height=80
           )
 
-        novo_end = st.text_input(
-            "Endereço / Local", value=registro_atual["Endereço / Local"]
+          salvar_edicao = st.form_submit_button(
+              "💾 Salvar Alterações na Planilha", type="primary"
+          )
+
+        if salvar_edicao:
+          with st.spinner("Atualizando linha no Google Sheets..."):
+            try:
+              aba_sheet = conectar_planilha()
+              valores_atualizados = [
+                  novo_orgao.strip(),
+                  novo_cargo.strip(),
+                  novo_aut.strip(),
+                  novo_tel.strip(),
+                  novo_mail.strip(),
+                  novo_end.strip(),
+                  nova_obs.strip(),
+              ]
+              aba_sheet.update(
+                  f"A{linha_alvo}:G{linha_alvo}",
+                  [valores_atualizados],
+                  value_input_option="USER_ENTERED",
+              )
+              st.cache_data.clear()
+              st.success(
+                  f"✅ Registro da linha {linha_alvo} atualizado com sucesso!"
+              )
+              st.rerun()
+            except Exception as e:
+              st.error(f"Erro ao atualizar registro: {type(e).__name__}: {e}")
+              st.code(traceback.format_exc(), language="text")
+
+        st.markdown("---")
+        st.markdown("**🗑️ Excluir este registro da planilha**")
+        confirmar_exclusao = st.checkbox(
+            f"Confirmo que desejo excluir permanentemente o registro da linha"
+            f" {linha_alvo} ({registro_atual['Órgão / Instituição']}).",
+            key=f"conf_exc_{linha_alvo}",
         )
-        nova_obs = st.text_area(
-            "Observações", value=registro_atual["Observações"], height=80
+        if st.button(
+            "🗑️ Excluir Registro",
+            key=f"btn_exc_{linha_alvo}",
+            disabled=not confirmar_exclusao,
+        ):
+          with st.spinner("Excluindo linha do Google Sheets..."):
+            try:
+              aba_sheet = conectar_planilha()
+              excluir_linhas_planilha(aba_sheet, [linha_alvo])
+              st.cache_data.clear()
+              st.success(
+                  f"🗑️ Registro da linha {linha_alvo} excluído com sucesso!"
+              )
+              st.rerun()
+            except Exception as e:
+              st.error(f"Erro ao excluir registro: {type(e).__name__}: {e}")
+              st.code(traceback.format_exc(), language="text")
+
+      with sub_duplicados:
+        st.markdown(
+            "Rastreia contatos com o mesmo **e-mail**, **telefone** ou"
+            " **órgão/autoridade** na planilha. Por padrão, apenas a 2ª"
+            " ocorrência em diante vem marcada em `Apagar?` para você manter o"
+            " primeiro registro."
         )
 
-        salvar_edicao = st.form_submit_button(
-            "💾 Salvar Alterações na Planilha", type="primary"
-        )
+        if st.button("🔎 Rastrear Duplicados Agora", type="primary"):
+          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
+              df_base
+          )
 
-      if salvar_edicao:
-        with st.spinner("Atualizando linha no Google Sheets..."):
-          try:
-            aba_sheet = conectar_planilha()
-            valores_atualizados = [
-                novo_orgao.strip(),
-                novo_cargo.strip(),
-                novo_aut.strip(),
-                novo_tel.strip(),
-                novo_mail.strip(),
-                novo_end.strip(),
-                nova_obs.strip(),
+        if "teo_duplicados_df" not in st.session_state:
+          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
+              df_base
+          )
+
+        df_dup = st.session_state["teo_duplicados_df"]
+        if df_dup.empty:
+          st.success(
+              "✅ Nenhum contato duplicado encontrado. A base já está enxuta!"
+          )
+        else:
+          st.warning(
+              f"⚠️ Foram encontradas {len(df_dup)} linhas em grupos de possível"
+              " duplicidade."
+          )
+          df_dup_edit = st.data_editor(
+              df_dup,
+              use_container_width=True,
+              hide_index=True,
+              disabled=[
+                  "Grupo",
+                  "Linha Planilha",
+                  "Órgão / Instituição",
+                  "Nome da Autoridade",
+                  "Telefone / WhatsApp",
+                  "E-mail Institucional",
+                  "Endereço / Local",
+              ],
+              key="editor_duplicados_teo",
+          )
+
+          confirmar_lote = st.checkbox(
+              "Confirmo que desejo excluir da planilha todas as linhas marcadas"
+              " como Apagar?.",
+              key="conf_lote_dup",
+          )
+          if st.button(
+              "🗑️ Apagar Duplicados Marcados",
+              disabled=not confirmar_lote,
+          ):
+            linhas_apagar = [
+                int(r["Linha Planilha"])
+                for _, r in df_dup_edit.iterrows()
+                if bool(r.get("Apagar?", False))
             ]
-            aba_sheet.update(
-                f"A{linha_alvo}:G{linha_alvo}",
-                [valores_atualizados],
-                value_input_option="USER_ENTERED",
-            )
-            st.cache_data.clear()
-            st.success(
-                f"✅ Registro da linha {linha_alvo} atualizado com sucesso!"
-            )
-            st.rerun()
-          except Exception as e:
-            st.error(f"Erro ao atualizar registro: {type(e).__name__}: {e}")
-            st.code(traceback.format_exc(), language="text")
+            if not linhas_apagar:
+              st.warning("Nenhuma linha marcada em Apagar?.")
+            else:
+              with st.spinner("Removendo registros duplicados da planilha..."):
+                try:
+                  aba_sheet = conectar_planilha()
+                  excluir_linhas_planilha(aba_sheet, linhas_apagar)
+                  st.cache_data.clear()
+                  if "teo_duplicados_df" in st.session_state:
+                    del st.session_state["teo_duplicados_df"]
+                  st.success(
+                      f"🗑️ {len(linhas_apagar)} linha(s) duplicada(s)"
+                      " removida(s) da planilha!"
+                  )
+                  st.rerun()
+                except Exception as e:
+                  st.error(
+                      f"Erro ao apagar duplicados: {type(e).__name__}: {e}"
+                  )
+                  st.code(traceback.format_exc(), language="text")
 
 st.markdown(
     """
