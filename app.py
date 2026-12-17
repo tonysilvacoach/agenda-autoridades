@@ -23,42 +23,41 @@ st.markdown(
     footer {visibility: hidden;}
 
     .block-container {
-        padding-top: 1.5rem;
+        padding-top: 1.4rem;
         padding-bottom: 2rem;
     }
 
     .teo-banner {
-        background: linear-gradient(135deg, #0b1324 0%, #162447 55%, #1f4068 100%);
-        color: #f8fafc;
-        padding: 22px 26px;
-        border-radius: 16px;
-        border: 1px solid rgba(56, 189, 248, 0.28);
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+        color: #ffffff;
+        padding: 20px 24px;
+        border-radius: 14px;
         border-left: 7px solid #38bdf8;
-        box-shadow: 0 10px 25px rgba(2, 6, 23, 0.22);
+        box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
         margin-bottom: 18px;
     }
     .teo-banner-tag {
         display: inline-block;
-        background: rgba(56, 189, 248, 0.16);
-        color: #7dd3fc;
-        border: 1px solid rgba(125, 211, 252, 0.35);
-        font-size: 0.78rem;
-        font-weight: 600;
+        background: rgba(255, 255, 255, 0.16);
+        color: #e0f2fe;
+        border: 1px solid rgba(224, 242, 254, 0.35);
+        font-size: 0.75rem;
+        font-weight: 700;
         padding: 3px 10px;
         border-radius: 999px;
         margin-bottom: 8px;
-        letter-spacing: 0.3px;
+        letter-spacing: 0.4px;
     }
     .teo-banner h2 {
         margin: 0 0 6px 0;
         color: #ffffff;
-        font-size: 1.65rem;
+        font-size: 1.6rem;
         font-weight: 700;
     }
     .teo-banner p {
         margin: 0;
-        color: #cbd5e1;
-        font-size: 0.96rem;
+        color: #e2e8f0;
+        font-size: 0.95rem;
     }
 
     .teo-card-header {
@@ -66,13 +65,15 @@ st.markdown(
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        margin-bottom: 8px;
+        gap: 10px;
+        margin-bottom: 10px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid #e2e8f0;
     }
     .teo-orgao-titulo {
         font-size: 1.18rem;
         font-weight: 700;
-        color: #f1f5f9;
+        color: #0f172a;
         margin: 0;
     }
     .teo-badges {
@@ -81,60 +82,63 @@ st.markdown(
         gap: 6px;
     }
     .teo-badge {
-        font-size: 0.75rem;
-        font-weight: 600;
-        padding: 3px 9px;
+        font-size: 0.76rem;
+        font-weight: 700;
+        padding: 3px 10px;
         border-radius: 999px;
         border: 1px solid transparent;
     }
     .badge-cargo {
-        background: rgba(56, 189, 248, 0.14);
-        color: #7dd3fc;
-        border-color: rgba(56, 189, 248, 0.3);
+        background: #e0f2fe;
+        color: #0369a1;
+        border-color: #7dd3fc;
     }
     .badge-tel {
-        background: rgba(34, 197, 94, 0.14);
-        color: #86efac;
-        border-color: rgba(34, 197, 94, 0.3);
+        background: #dcfce7;
+        color: #15803d;
+        border-color: #86efac;
     }
     .badge-email {
-        background: rgba(250, 204, 21, 0.14);
-        color: #fde047;
-        border-color: rgba(250, 204, 21, 0.3);
+        background: #fef9c3;
+        color: #a16207;
+        border-color: #fde047;
     }
     .badge-local {
-        background: rgba(168, 85, 247, 0.14);
-        color: #d8b4fe;
-        border-color: rgba(168, 85, 247, 0.3);
+        background: #f3e8ff;
+        color: #6b21a8;
+        border-color: #d8b4fe;
     }
 
     .teo-meta-linha {
-        color: #e2e8f0;
-        font-size: 0.94rem;
-        margin: 4px 0;
+        color: #1e293b;
+        font-size: 0.95rem;
+        margin: 5px 0;
+        line-height: 1.45;
     }
     .teo-meta-rotulo {
-        color: #94a3b8;
-        font-weight: 600;
+        color: #0f172a;
+        font-weight: 700;
     }
 
     .teo-obs-box {
-        background: rgba(15, 23, 42, 0.65);
-        border-left: 3px solid #38bdf8;
-        padding: 8px 12px;
+        background: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        border-left: 4px solid #0284c7;
+        padding: 10px 14px;
         border-radius: 8px;
-        color: #cbd5e1;
-        font-size: 0.88rem;
-        margin-top: 8px;
+        color: #0f172a;
+        font-size: 0.9rem;
+        margin-top: 10px;
     }
 
     .teo-footer {
         margin-top: 32px;
         padding-top: 16px;
-        border-top: 1px solid #334155;
+        border-top: 1px solid #cbd5e1;
         text-align: center;
-        color: #94a3b8;
+        color: #475569;
         font-size: 0.88rem;
+        font-weight: 500;
     }
     </style>
     """,
@@ -332,7 +336,6 @@ def conectar_planilha():
 
 
 def excluir_linhas_planilha(aba_sheet, linhas_indices: list[int]):
-  # Exclui de baixo para cima para que os índices superiores não mudem durante a remoção.
   for linha_num in sorted(set(int(x) for x in linhas_indices), reverse=True):
     if linha_num >= HEADER_ROW_INDEX + 1:
       aba_sheet.delete_rows(linha_num)
@@ -396,7 +399,6 @@ def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
         "org_n": org_n,
     })
 
-  # Agrupa por chaves exatas (e-mail, telefone ou combinação órgão + autoridade/contato)
   mapa_grupo = {}
   for idx_reg, item in enumerate(registros):
     for ch in item["chaves"]:
@@ -408,7 +410,6 @@ def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
   if not grupos_duplicados:
     return pd.DataFrame()
 
-  # Une grupos que compartilham registros
   visitados = set()
   linhas_resultado = []
   grupo_contador = 0
@@ -433,7 +434,6 @@ def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
     grupo_contador += 1
     ordenados = sorted(componente)
 
-    # Marca por padrão a partir do 2º registro do grupo para facilitar limpeza rápida
     for pos_no_grupo, idx_reg in enumerate(ordenados):
       r = registros[idx_reg]["row"]
       sugestao_apagar = pos_no_grupo > 0
@@ -827,12 +827,12 @@ with aba_consulta:
 
         if cargo and autoridade:
           st.markdown(
-              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Cargo/Setor:</span> {escapar_html(cargo)} — <em>{escapar_html(autoridade)}</em></div>',
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Cargo/Setor:</span> {escapar_html(cargo)} — <strong>{escapar_html(autoridade)}</strong></div>',
               unsafe_allow_html=True,
           )
         elif autoridade:
           st.markdown(
-              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Referência/Autoridade:</span> <em>{escapar_html(autoridade)}</em></div>',
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Referência/Autoridade:</span> <strong>{escapar_html(autoridade)}</strong></div>',
               unsafe_allow_html=True,
           )
         elif cargo:
