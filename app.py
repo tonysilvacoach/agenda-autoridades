@@ -11,7 +11,7 @@ from pypdf import PdfReader
 import streamlit as st
 
 st.set_page_config(
-    page_title="Téo • Triagem e Endereços Oficiais — Fórum de Formosa",
+    page_title="Téo • Triagem e Endereços Oficiais",
     page_icon="🤖",
     layout="wide",
 )
@@ -21,27 +21,116 @@ st.markdown(
     <style>
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
+
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2rem;
+    }
+
     .teo-banner {
-        background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
+        background: linear-gradient(135deg, #0b1324 0%, #162447 55%, #1f4068 100%);
         color: #f8fafc;
-        padding: 18px 22px;
-        border-radius: 12px;
-        border-left: 6px solid #38bdf8;
-        margin-bottom: 14px;
+        padding: 22px 26px;
+        border-radius: 16px;
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        border-left: 7px solid #38bdf8;
+        box-shadow: 0 10px 25px rgba(2, 6, 23, 0.22);
+        margin-bottom: 18px;
+    }
+    .teo-banner-tag {
+        display: inline-block;
+        background: rgba(56, 189, 248, 0.16);
+        color: #7dd3fc;
+        border: 1px solid rgba(125, 211, 252, 0.35);
+        font-size: 0.78rem;
+        font-weight: 600;
+        padding: 3px 10px;
+        border-radius: 999px;
+        margin-bottom: 8px;
+        letter-spacing: 0.3px;
     }
     .teo-banner h2 {
-        margin: 0 0 4px 0;
+        margin: 0 0 6px 0;
         color: #ffffff;
-        font-size: 1.55rem;
+        font-size: 1.65rem;
+        font-weight: 700;
     }
     .teo-banner p {
         margin: 0;
         color: #cbd5e1;
-        font-size: 0.95rem;
+        font-size: 0.96rem;
     }
+
+    .teo-card-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+    }
+    .teo-orgao-titulo {
+        font-size: 1.18rem;
+        font-weight: 700;
+        color: #f1f5f9;
+        margin: 0;
+    }
+    .teo-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .teo-badge {
+        font-size: 0.75rem;
+        font-weight: 600;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+    }
+    .badge-cargo {
+        background: rgba(56, 189, 248, 0.14);
+        color: #7dd3fc;
+        border-color: rgba(56, 189, 248, 0.3);
+    }
+    .badge-tel {
+        background: rgba(34, 197, 94, 0.14);
+        color: #86efac;
+        border-color: rgba(34, 197, 94, 0.3);
+    }
+    .badge-email {
+        background: rgba(250, 204, 21, 0.14);
+        color: #fde047;
+        border-color: rgba(250, 204, 21, 0.3);
+    }
+    .badge-local {
+        background: rgba(168, 85, 247, 0.14);
+        color: #d8b4fe;
+        border-color: rgba(168, 85, 247, 0.3);
+    }
+
+    .teo-meta-linha {
+        color: #e2e8f0;
+        font-size: 0.94rem;
+        margin: 4px 0;
+    }
+    .teo-meta-rotulo {
+        color: #94a3b8;
+        font-weight: 600;
+    }
+
+    .teo-obs-box {
+        background: rgba(15, 23, 42, 0.65);
+        border-left: 3px solid #38bdf8;
+        padding: 8px 12px;
+        border-radius: 8px;
+        color: #cbd5e1;
+        font-size: 0.88rem;
+        margin-top: 8px;
+    }
+
     .teo-footer {
-        margin-top: 28px;
-        padding-top: 14px;
+        margin-top: 32px;
+        padding-top: 16px;
         border-top: 1px solid #334155;
         text-align: center;
         color: #94a3b8;
@@ -55,8 +144,9 @@ st.markdown(
 st.markdown(
     """
     <div class="teo-banner">
+        <div class="teo-banner-tag">DIRETORIO &amp; TRIAGEM OFICIAL</div>
         <h2>🤖 Téo — Triagem e Endereços Oficiais</h2>
-        <p>Agente de IA do departamento de contatos, órgãos, autoridades e endereços • Consulta rápida, triagem inteligente e edição direta</p>
+        <p>Consulta rápida, triagem inteligente de listas, PDF e Word, e edição direta na base</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -127,6 +217,18 @@ def limpar_valor(val) -> str:
     pass
   s = str(val).strip()
   return "" if s.lower() == "nan" else s
+
+
+def escapar_html(texto: str) -> str:
+  if not texto:
+    return ""
+  return (
+      str(texto)
+      .replace("&", "&amp;")
+      .replace("<", "&lt;")
+      .replace(">", "&gt;")
+      .replace('"', "&quot;")
+  )
 
 
 def normalizar_busca(texto: str) -> str:
@@ -601,18 +703,56 @@ with aba_consulta:
       obs = limpar_valor(row.get("Observações", ""))
       wa_link = montar_link_whatsapp(telefone)
 
+      badges_html = []
+      if cargo or autoridade:
+        badges_html.append(
+            '<span class="teo-badge badge-cargo">👤 Autoridade / Setor</span>'
+        )
+      if telefone:
+        badges_html.append(
+            '<span class="teo-badge badge-tel">📞 Telefone</span>'
+        )
+      if email:
+        badges_html.append(
+            '<span class="teo-badge badge-email">✉️ E-mail</span>'
+        )
+      if endereco:
+        badges_html.append(
+            '<span class="teo-badge badge-local">📍 Endereço</span>'
+        )
+
       with st.container(border=True):
-        st.subheader(f"🏢 {orgao}")
+        st.markdown(
+            f"""
+            <div class="teo-card-header">
+                <div class="teo-orgao-titulo">🏢 {escapar_html(orgao)}</div>
+                <div class="teo-badges">{"".join(badges_html)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         if cargo and autoridade:
-          st.write(f"**Cargo/Setor:** {cargo} — *{autoridade}*")
+          st.markdown(
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Cargo/Setor:</span> {escapar_html(cargo)} — <em>{escapar_html(autoridade)}</em></div>',
+              unsafe_allow_html=True,
+          )
         elif autoridade:
-          st.write(f"**Referência/Autoridade:** *{autoridade}*")
+          st.markdown(
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Referência/Autoridade:</span> <em>{escapar_html(autoridade)}</em></div>',
+              unsafe_allow_html=True,
+          )
         elif cargo:
-          st.write(f"**Cargo/Setor:** {cargo}")
+          st.markdown(
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">Cargo/Setor:</span> {escapar_html(cargo)}</div>',
+              unsafe_allow_html=True,
+          )
 
         if endereco:
-          st.write(f"📍 **Local:** {endereco}")
+          st.markdown(
+              f'<div class="teo-meta-linha"><span class="teo-meta-rotulo">📍 Local:</span> {escapar_html(endereco)}</div>',
+              unsafe_allow_html=True,
+          )
 
         col1, col2 = st.columns(2)
         with col1:
@@ -628,7 +768,10 @@ with aba_consulta:
             st.markdown(f"✉️ **E-mail:** [{email}](mailto:{email})")
 
         if obs:
-          st.info(f"💡 **Observações:** {obs}")
+          st.markdown(
+              f'<div class="teo-obs-box">💡 <strong>Observações:</strong> {escapar_html(obs)}</div>',
+              unsafe_allow_html=True,
+          )
 
         with st.expander(f"📋 Copiar contato rápido #{pos + 1}"):
           st.code(formatar_contato_copiar(row), language="text")
