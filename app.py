@@ -392,6 +392,18 @@ def limpar_valor(val) -> str:
   return "" if s.lower() == "nan" else s
 
 
+def garantir_orgao_preenchido(linha_vals: list[str]) -> list[str]:
+  """Garante que a coluna A (Órgão / Instituição) nunca fique vazia ao salvar."""
+  vals = [limpar_valor(v) for v in linha_vals]
+  if not vals[0]:
+    # Usa Autoridade, Cargo, Telefone, E-mail ou Endereço como identificação principal
+    for candidato in (vals[2], vals[1], vals[3], vals[4], vals[5]):
+      if candidato:
+        vals[0] = candidato
+        break
+  return vals
+
+
 def escapar_html(texto: str) -> str:
   if not texto:
     return ""
@@ -532,20 +544,63 @@ def excluir_linhas_planilha(aba_sheet, linhas_indices: list[int]):
     aba_sheet.spreadsheet.batch_update({"requests": requests})
 
 
+def _carregar_via_gspread() -> pd.DataFrame:
+  aba_sheet = conectar_planilha()
+  todas_linhas = aba_sheet.get_all_values()
+  if len(todas_linhas) <= HEADER_ROW_INDEX:
+    return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_linha_sheet"])
+
+  dados_linhas = []
+  for idx_zero in range(HEADER_ROW_INDEX, len(todas_linhas)):
+    linha_bruta = todas_linhas[idx_zero]
+    vals = [
+        limpar_valor(linha_bruta[i]) if i < len(linha_bruta) else ""
+        for i in range(len(COLUNAS_OFICIAIS))
+    ]
+    if any(vals):
+      registro = dict(zip(COLUNAS_OFICIAIS, vals))
+      registro["_linha_sheet"] = idx_zero + 1
+      dados_linhas.append(registro)
+
+  return pd.DataFrame(dados_linhas)
+
+
+def _carregar_via_csv() -> pd.DataFrame:
+  df = pd.read_csv(SHEET_URL, skiprows=4, dtype=str)
+  df.columns = [str(c).strip() for c in df.columns]
+  if "Órgão / Instituição" not in df.columns and len(df.columns) > 0:
+    df = df.rename(columns={df.columns[0]: "Órgão / Instituição"})
+  df["_linha_sheet"] = df.index + HEADER_ROW_INDEX + 1
+  for col in COLUNAS_OFICIAIS:
+    if col not in df.columns:
+      df[col] = ""
+    df[col] = df[col].apply(limpar_valor)
+  mask_tem_dado = df[COLUNAS_OFICIAIS].apply(
+      lambda r: any(bool(x) for x in r), axis=1
+  )
+  return df[mask_tem_dado].copy()
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def carregar_dados():
   try:
-    df = pd.read_csv(SHEET_URL, skiprows=4)
-    df.columns = [str(c).strip() for c in df.columns]
-    if "Órgão / Instituição" not in df.columns and len(df.columns) > 0:
-      df = df.rename(columns={df.columns[0]: "Órgão / Instituição"})
-    df["_linha_sheet"] = df.index + HEADER_ROW_INDEX + 1
-    df = df.dropna(subset=["Órgão / Instituição"]).copy()
+    df = None
+    if "gcp_json" in st.secrets:
+      try:
+        df = _carregar_via_gspread()
+      except Exception:
+        df = None
+
+    if df is None:
+      df = _carregar_via_csv()
+
+    if df.empty:
+      return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_linha_sheet", "_busca_norm"])
+
     for col in COLUNAS_OFICIAIS:
       if col not in df.columns:
         df[col] = ""
       df[col] = df[col].apply(limpar_valor)
-    df = df[df["Órgão / Instituição"] != ""].copy()
 
     df["_busca_norm"] = df.apply(
         lambda r: normalizar_busca(
@@ -553,10 +608,10 @@ def carregar_dados():
         ),
         axis=1,
     )
-    return df
+    return df.reset_index(drop=True)
   except Exception as e:
     st.error(f"Erro ao carregar dados: {e}")
-    return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_busca_norm"])
+    return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_linha_sheet", "_busca_norm"])
 
 
 def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
@@ -676,12 +731,18 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
   mime_type = "image/png" if nome.endswith(".png") else "image/jpeg"
 
   prompt = (
-      "Extraia TODOS os contatos, órgãos, autoridades, telefones, e-mails e"
-      " endereços visíveis nesta imagem. Retorne EXCLUSIVAMENTE um JSON válido"
-      " no formato de lista de objetos, onde cada objeto tenha exatamente estas"
-      ' chaves: "Órgão / Instituição", "Cargo / Função", "Nome da Autoridade",'
+      "Extraia TODOS os contatos, órgãos, setores, autoridades, telefones,"
+      " números de WhatsApp, ramais, e-mails e endereços visíveis nesta"
+      " imagem. Retorne EXCLUSIVAMENTE um JSON válido no formato de lista de"
+      " objetos, onde cada objeto tenha exatamente estas chaves:"
+      ' "Órgão / Instituição", "Cargo / Função", "Nome da Autoridade",'
       ' "Telefone / WhatsApp", "E-mail Institucional", "Endereço / Local",'
-      ' "Observações". Use string vazia "" para campos não encontrados.'
+      ' "Observações". Regras importantes: 1) NUNCA deixe "Órgão /'
+      ' Instituição" vazio — se a imagem mostrar apenas o nome de uma pessoa'
+      " ou setor com telefone, repita o nome ou setor em"
+      ' "Órgão / Instituição". 2) Extraia todos os números de telefone'
+      ' exatamente como aparecem (com DDD, se houver). 3) Use string vazia ""'
+      " apenas para os demais campos não encontrados."
   )
 
   client = genai.Client(api_key=api_key)
@@ -757,6 +818,7 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
       continue
     vals = [limpar_valor(item.get(c, "")) for c in COLUNAS_OFICIAIS]
     if any(vals):
+      vals = garantir_orgao_preenchido(vals)
       linhas.append([True] + vals)
 
   if not linhas:
@@ -885,7 +947,7 @@ def organizar_e_limpar_lista(texto_bruto: str) -> list:
 
   regex_email = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
   regex_telefone = re.compile(
-      r"(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?\d{4,5}-?\d{4}"
+      r"(?:\+?55[\s.-]*)?(?:\(?\d{2}\)?[\s.-]*)?(?:9[\s.-]?)?\d{4,5}[\s.-]?\d{4}"
   )
   regex_inicio_local = re.compile(
       r"^(?:Endere[çc]o|Local|Rua|Av\.?|Avenida|Qd\.?|Quadra|Lt\.?|Lote|Setor|Centro|CEP|F[óo]rum\s+de)\b",
@@ -938,17 +1000,10 @@ def organizar_e_limpar_lista(texto_bruto: str) -> list:
 
     orgao, cargo, autoridade, endereco, obs = separar_local_e_orgao(sem_tel)
 
-    if orgao or email_str or tel_str:
-      novas_linhas.append([
-          True,
-          orgao,
-          cargo,
-          autoridade,
-          tel_str,
-          email_str,
-          endereco,
-          obs,
-      ])
+    vals = [orgao, cargo, autoridade, tel_str, email_str, endereco, obs]
+    if any(vals):
+      vals = garantir_orgao_preenchido(vals)
+      novas_linhas.append([True] + vals)
 
   return novas_linhas
 
@@ -990,6 +1045,8 @@ def renderizar_cartao_contato(row: pd.Series, indice_global: int):
   endereco = limpar_valor(row.get("Endereço / Local", ""))
   obs = limpar_valor(row.get("Observações", ""))
   wa_link = montar_link_whatsapp(telefone)
+
+  titulo_cartao = orgao or autoridade or cargo or telefone or email or "Contato"
 
   badges = []
   if cargo or autoridade:
@@ -1052,7 +1109,7 @@ def renderizar_cartao_contato(row: pd.Series, indice_global: int):
       f"""
       <div class="teo-card">
           <div class="teo-card-top">
-              <div class="teo-card-title">🏢 {escapar_html(orgao)}</div>
+              <div class="teo-card-title">🏢 {escapar_html(titulo_cartao)}</div>
               <div class="teo-badges">{"".join(badges)}</div>
           </div>
           {"".join(linhas_html)}
@@ -1077,6 +1134,9 @@ def atualizar_dados_callback():
 
 df_base = carregar_dados()
 
+if "teo_msg_sucesso" in st.session_state:
+  st.success(st.session_state.pop("teo_msg_sucesso"))
+
 aba_consulta, aba_alimentador, aba_editar = st.tabs([
     "🔍 Triagem e Consulta Rápida",
     "⚡ Téo — Alimentador de Endereços e Contatos",
@@ -1090,10 +1150,12 @@ with aba_consulta:
     if "pagina_atual_teo" not in st.session_state:
       st.session_state["pagina_atual_teo"] = 1
 
-    col_busca, col_filtro, col_limpar, col_atualizar = st.columns([4, 2, 1, 1])
+    col_busca, col_filtro, col_ordem, col_limpar, col_atualizar = st.columns(
+        [3.6, 1.8, 1.8, 1.0, 1.1]
+    )
     with col_busca:
       termo = st.text_input(
-          "🔍 Pesquisar Órgão, Autoridade, Cargo ou Local:",
+          "🔍 Pesquisar Órgão, Autoridade, Telefone ou Local:",
           key="busca_termo",
           placeholder="Ex: forum, 3a vara, luziania, delegacia...",
       )
@@ -1102,6 +1164,12 @@ with aba_consulta:
           "Filtrar por:",
           ["Todos", "Com Telefone", "Com E-mail", "Com Endereço"],
           key="filtro_tipo_teo",
+      )
+    with col_ordem:
+      ordem_exibicao = st.selectbox(
+          "Ordenar:",
+          ["Mais recentes primeiro", "Ordem da planilha"],
+          key="ordem_teo",
       )
     with col_limpar:
       st.write("")
@@ -1125,6 +1193,9 @@ with aba_consulta:
       df_filtrado = df_filtrado[df_filtrado["E-mail Institucional"] != ""]
     elif filtro_tipo == "Com Endereço":
       df_filtrado = df_filtrado[df_filtrado["Endereço / Local"] != ""]
+
+    if ordem_exibicao == "Mais recentes primeiro" and "_linha_sheet" in df_filtrado.columns:
+      df_filtrado = df_filtrado.sort_values(by="_linha_sheet", ascending=False)
 
     total_reg = len(df_filtrado)
     com_email = int((df_filtrado["E-mail Institucional"] != "").sum())
@@ -1298,6 +1369,7 @@ with aba_alimentador:
                     limpar_valor(r.get(c, "")) for c in COLUNAS_OFICIAIS
                 ]
                 if any(linha_vals):
+                  linha_vals = garantir_orgao_preenchido(linha_vals)
                   linhas_para_gravar.append(linha_vals)
 
             if not linhas_para_gravar:
@@ -1305,13 +1377,16 @@ with aba_alimentador:
             else:
               aba_sheet = conectar_planilha()
               aba_sheet.append_rows(
-                  linhas_para_gravar, value_input_option="USER_ENTERED"
+                  linhas_para_gravar,
+                  value_input_option="RAW",
+                  insert_data_option="INSERT_ROWS",
+                  table_range="A5:G5",
               )
               st.cache_data.clear()
               del st.session_state["teo_previa_df"]
-              st.success(
+              st.session_state["teo_msg_sucesso"] = (
                   f"✅ Pronto! {len(linhas_para_gravar)} registro(s) gravado(s)"
-                  " diretamente na planilha!"
+                  " na planilha e já disponíveis na aba de consulta!"
               )
               st.rerun()
           except Exception as e:
@@ -1331,7 +1406,7 @@ with aba_editar:
 
       with sub_edicao:
         opcoes_reg = {
-            f"Linha {int(r['_linha_sheet'])} — {r['Órgão / Instituição']}"
+            f"Linha {int(r['_linha_sheet'])} — {r['Órgão / Instituição'] or r['Nome da Autoridade'] or r['Telefone / WhatsApp']}"
             + (
                 f" ({r['E-mail Institucional']})"
                 if r["E-mail Institucional"]
@@ -1384,7 +1459,7 @@ with aba_editar:
           with st.spinner("Atualizando linha no Google Sheets..."):
             try:
               aba_sheet = conectar_planilha()
-              valores_atualizados = [
+              valores_atualizados = garantir_orgao_preenchido([
                   novo_orgao.strip(),
                   novo_cargo.strip(),
                   novo_aut.strip(),
@@ -1392,14 +1467,14 @@ with aba_editar:
                   novo_mail.strip(),
                   novo_end.strip(),
                   nova_obs.strip(),
-              ]
+              ])
               aba_sheet.update(
                   f"A{linha_alvo}:G{linha_alvo}",
                   [valores_atualizados],
-                  value_input_option="USER_ENTERED",
+                  value_input_option="RAW",
               )
               st.cache_data.clear()
-              st.success(
+              st.session_state["teo_msg_sucesso"] = (
                   f"✅ Registro da linha {linha_alvo} atualizado com sucesso!"
               )
               st.rerun()
@@ -1424,7 +1499,7 @@ with aba_editar:
               aba_sheet = conectar_planilha()
               excluir_linhas_planilha(aba_sheet, [linha_alvo])
               st.cache_data.clear()
-              st.success(
+              st.session_state["teo_msg_sucesso"] = (
                   f"🗑️ Registro da linha {linha_alvo} excluído com sucesso!"
               )
               st.rerun()
@@ -1473,7 +1548,7 @@ with aba_editar:
                   st.cache_data.clear()
                   if "teo_duplicados_df" in st.session_state:
                     del st.session_state["teo_duplicados_df"]
-                  st.success(
+                  st.session_state["teo_msg_sucesso"] = (
                       f"🧹 Limpeza automática concluída!"
                       f" {len(linhas_auto_apagar)} contato(s) idêntico(s)"
                       " excluído(s) da planilha."
@@ -1542,7 +1617,7 @@ with aba_editar:
                     excluir_linhas_planilha(aba_sheet, linhas_apagar)
                     st.cache_data.clear()
                     del st.session_state["teo_duplicados_df"]
-                    st.success(
+                    st.session_state["teo_msg_sucesso"] = (
                         f"🗑️ {len(linhas_apagar)} linha(s) idêntica(s)"
                         " removida(s) da planilha!"
                     )
