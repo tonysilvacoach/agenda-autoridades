@@ -392,6 +392,23 @@ def limpar_valor(val) -> str:
   return "" if s.lower() == "nan" else s
 
 
+def tem_telefone_valido(tel_texto: str) -> bool:
+  digitos = re.sub(r"\D", "", limpar_valor(tel_texto))
+  return len(digitos) >= 4
+
+
+def tem_email_valido(mail_texto: str) -> bool:
+  m = limpar_valor(mail_texto)
+  return bool(re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", m))
+
+
+def tem_contato_valido(linha_vals: list[str]) -> bool:
+  """Aceita apenas registros que possuem telefone/ramal válido OU e-mail válido."""
+  if len(linha_vals) < 5:
+    return False
+  return tem_telefone_valido(linha_vals[3]) or tem_email_valido(linha_vals[4])
+
+
 def garantir_orgao_preenchido(linha_vals: list[str]) -> list[str]:
   """Garante que a coluna A (Órgão / Instituição) nunca fique vazia ao salvar."""
   vals = [limpar_valor(v) for v in linha_vals]
@@ -425,6 +442,57 @@ def normalizar_busca(texto: str) -> str:
   texto = re.sub(r"[^a-z0-9@.\s]", " ", texto)
   texto = re.sub(r"\s+", " ", texto).strip()
   return texto
+
+
+def extrair_telefones_normalizados(tel_texto: str) -> set[str]:
+  """Retorna conjunto de chaves numéricas de telefone (últimos 8 dígitos ou ramal >= 4)."""
+  texto = limpar_valor(tel_texto)
+  if not texto:
+    return set()
+  partes = re.split(r"[/;,|\n]+", texto)
+  chaves = set()
+  for p in partes:
+    dig = re.sub(r"\D", "", p)
+    if len(dig) >= 8:
+      chaves.add(dig[-8:])
+    elif len(dig) >= 4:
+      chaves.add(dig)
+  return chaves
+
+
+def extrair_emails_normalizados(mail_texto: str) -> set[str]:
+  texto = limpar_valor(mail_texto).lower()
+  if not texto:
+    return set()
+  encontrados = re.findall(
+      r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", texto
+  )
+  return set(encontrados)
+
+
+def pontuacao_completude(row: pd.Series) -> tuple:
+  """Quanto maior a pontuação, mais completo é o registro (prioridade para manter)."""
+  tels = extrair_telefones_normalizados(row.get("Telefone / WhatsApp", ""))
+  mails = extrair_emails_normalizados(row.get("E-mail Institucional", ""))
+  tem_tel = 1 if tels else 0
+  tem_mail = 1 if mails else 0
+  tem_end = 1 if limpar_valor(row.get("Endereço / Local", "")) else 0
+  tem_aut = 1 if limpar_valor(row.get("Nome da Autoridade", "")) else 0
+  tem_cargo = 1 if limpar_valor(row.get("Cargo / Função", "")) else 0
+  tem_obs = 1 if limpar_valor(row.get("Observações", "")) else 0
+  total_chars = sum(
+      len(limpar_valor(row.get(c, ""))) for c in COLUNAS_OFICIAIS
+  )
+  # Prioriza: ter tel + e-mail juntos > ter tel ou e-mail > quantidade de números/e-mails > demais campos > linha mais antiga
+  return (
+      tem_tel + tem_mail,
+      tem_tel,
+      tem_mail,
+      len(tels) + len(mails),
+      tem_end + tem_aut + tem_cargo + tem_obs,
+      total_chars,
+      -int(row.get("_linha_sheet", 999999)),
+  )
 
 
 def token_parecido(termo_tok: str, alvo_norm: str, palavras_alvo: list) -> bool:
@@ -613,36 +681,119 @@ def carregar_dados():
     return pd.DataFrame(columns=COLUNAS_OFICIAIS + ["_linha_sheet", "_busca_norm"])
 
 
-def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
+def rastrear_duplicados_inteligente(
+    df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+  """Retorna (df_seguros, df_revisao).
+
+  - df_seguros: contatos 100% idênticos, cópias vazias (sem tel/e-mail) ou
+    cópias incompletas do mesmo nome cujo telefone/e-mail já está contido no
+    registro mais completo. Sempre mantém o registro mais completo e marca os
+    demais como Apagar? = True.
+  - df_revisao: contatos com o mesmo nome/órgão, mas com telefones ou e-mails
+    DIFERENTES. Nunca são marcados automaticamente (Apagar? = False) para o
+    usuário analisar e decidir antes de excluir.
+  """
   if df.empty or len(df) < 2:
-    return pd.DataFrame()
+    return pd.DataFrame(), pd.DataFrame()
 
-  colunas_chave = [
-      "Órgão / Instituição",
-      "Cargo / Função",
-      "Nome da Autoridade",
-      "Telefone / WhatsApp",
-      "E-mail Institucional",
-      "Endereço / Local",
-  ]
-
-  mapa_grupo = {}
+  grupos_por_nome = {}
   for _, row in df.iterrows():
-    chave_exata = tuple(normalizar_busca(row.get(c, "")) for c in colunas_chave)
-    if any(chave_exata):
-      mapa_grupo.setdefault(chave_exata, []).append(row)
+    org_n = normalizar_busca(row.get("Órgão / Instituição", ""))
+    aut_n = normalizar_busca(row.get("Nome da Autoridade", ""))
+    chave_nome = org_n or aut_n
+    if chave_nome:
+      grupos_por_nome.setdefault(chave_nome, []).append(row)
 
-  linhas_resultado = []
-  grupo_contador = 0
+  linhas_seguras = []
+  linhas_revisao = []
+  grp_seguro_id = 0
+  grp_revisao_id = 0
+  linhas_ja_marcadas_seguro = set()
 
-  for _, rows_iguais in mapa_grupo.items():
-    if len(rows_iguais) > 1:
-      grupo_contador += 1
-      for pos_no_grupo, r in enumerate(rows_iguais):
-        linhas_resultado.append({
-            "Apagar?": pos_no_grupo > 0,
-            "Grupo": f"Igual #{grupo_contador}",
-            "Linha Planilha": int(r["_linha_sheet"]),
+  for _, rows in grupos_por_nome.items():
+    if len(rows) < 2:
+      continue
+
+    # Ordena do mais completo (tel + email + dados) para o mais vazio
+    ordenados = sorted(rows, key=pontuacao_completude, reverse=True)
+
+    mantidos = []
+    descartados_info = []  # lista de (row_descartada, row_mantida, motivo)
+
+    for r in ordenados:
+      tels_r = extrair_telefones_normalizados(r.get("Telefone / WhatsApp", ""))
+      mails_r = extrair_emails_normalizados(r.get("E-mail Institucional", ""))
+
+      duplicado_de = None
+      motivo = ""
+
+      for m in mantidos:
+        tels_m = extrair_telefones_normalizados(
+            m.get("Telefone / WhatsApp", "")
+        )
+        mails_m = extrair_emails_normalizados(
+            m.get("E-mail Institucional", "")
+        )
+
+        # Caso A: r não tem telefone nem e-mail (vazio)
+        if not tels_r and not mails_r:
+          duplicado_de = m
+          if tels_m or mails_m:
+            motivo = "Cópia vazia (outro registro tem tel/e-mail)"
+          else:
+            motivo = "Cópia duplicada vazia"
+          break
+
+        # Caso B: todos os telefones e e-mails de r já existem em m
+        tels_contidos = tels_r.issubset(tels_m)
+        mails_contidos = mails_r.issubset(mails_m)
+
+        if tels_contidos and mails_contidos:
+          duplicado_de = m
+          if tels_r == tels_m and mails_r == mails_m:
+            motivo = "Mesmo nome e mesmo contato (idêntico)"
+          else:
+            motivo = "Cópia incompleta (outro registro é mais completo)"
+          break
+
+      if duplicado_de is not None:
+        descartados_info.append((r, duplicado_de, motivo))
+      else:
+        mantidos.append(r)
+
+    # Registra grupo seguro (mantidos que tiveram cópias + suas cópias marcadas)
+    if descartados_info:
+      grp_seguro_id += 1
+      mantidos_envolvidos = []
+      ids_mantidos_env = set()
+      for _, m, _ in descartados_info:
+        ln_m = int(m["_linha_sheet"])
+        if ln_m not in ids_mantidos_env:
+          ids_mantidos_env.add(ln_m)
+          mantidos_envolvidos.append(m)
+
+      for m in mantidos_envolvidos:
+        linhas_seguras.append({
+            "Apagar?": False,
+            "Motivo": "✅ Manter (mais completo)",
+            "Grupo": f"Seguro #{grp_seguro_id}",
+            "Linha Planilha": int(m["_linha_sheet"]),
+            "Órgão / Instituição": m["Órgão / Instituição"],
+            "Nome da Autoridade": m["Nome da Autoridade"],
+            "Telefone / WhatsApp": m["Telefone / WhatsApp"],
+            "E-mail Institucional": m["E-mail Institucional"],
+            "Endereço / Local": m["Endereço / Local"],
+        })
+
+      for r, _, motivo in descartados_info:
+        ln_r = int(r["_linha_sheet"])
+        linhas_ja_marcadas_seguro.add(ln_r)
+        linhas_seguras.append({
+            "Apagar?": True,
+            "Motivo": f"🗑️ {motivo}",
+            "Grupo": f"Seguro #{grp_seguro_id}",
+            "Linha Planilha": ln_r,
             "Órgão / Instituição": r["Órgão / Instituição"],
             "Nome da Autoridade": r["Nome da Autoridade"],
             "Telefone / WhatsApp": r["Telefone / WhatsApp"],
@@ -650,7 +801,49 @@ def rastrear_duplicados_na_base(df: pd.DataFrame) -> pd.DataFrame:
             "Endereço / Local": r["Endereço / Local"],
         })
 
-  return pd.DataFrame(linhas_resultado)
+    # Se sobraram 2 ou mais registros "mantidos" com o mesmo nome, eles têm números/e-mails diferentes -> revisão manual!
+    if len(mantidos) >= 2:
+      grp_revisao_id += 1
+      for m in mantidos:
+        linhas_revisao.append({
+            "Apagar?": False,
+            "Motivo": "⚠️ Mesmo nome, mas telefone/e-mail diferente",
+            "Grupo": f"Analisar #{grp_revisao_id}",
+            "Linha Planilha": int(m["_linha_sheet"]),
+            "Órgão / Instituição": m["Órgão / Instituição"],
+            "Nome da Autoridade": m["Nome da Autoridade"],
+            "Telefone / WhatsApp": m["Telefone / WhatsApp"],
+            "E-mail Institucional": m["E-mail Institucional"],
+            "Endereço / Local": m["Endereço / Local"],
+        })
+
+  # Também verifica se há linhas vazias isoladas (sem telefone e sem e-mail) na base
+  vazios_isolados = []
+  for _, row in df.iterrows():
+    ln = int(row["_linha_sheet"])
+    if ln in linhas_ja_marcadas_seguro:
+      continue
+    if not extrair_telefones_normalizados(
+        row.get("Telefone / WhatsApp", "")
+    ) and not extrair_emails_normalizados(row.get("E-mail Institucional", "")):
+      vazios_isolados.append(row)
+
+  if vazios_isolados:
+    grp_revisao_id += 1
+    for v in vazios_isolados:
+      linhas_revisao.append({
+          "Apagar?": False,
+          "Motivo": "⚠️ Registro sem telefone e sem e-mail",
+          "Grupo": f"Sem contato #{grp_revisao_id}",
+          "Linha Planilha": int(v["_linha_sheet"]),
+          "Órgão / Instituição": v["Órgão / Instituição"],
+          "Nome da Autoridade": v["Nome da Autoridade"],
+          "Telefone / WhatsApp": v["Telefone / WhatsApp"],
+          "E-mail Institucional": v["E-mail Institucional"],
+          "Endereço / Local": v["Endereço / Local"],
+      })
+
+  return pd.DataFrame(linhas_seguras), pd.DataFrame(linhas_revisao)
 
 
 def extrair_texto_pdf(arquivo_bytes: bytes) -> str:
@@ -706,10 +899,11 @@ def extrair_texto_arquivo_enviado(arquivo_up) -> tuple[str, str]:
         "Arquivos antigos '.doc' não são suportados diretamente. Salve como"
         " '.docx' ou '.pdf' e envie novamente."
     )
-  return "", "Formato não suportado. Envie arquivos .pdf, .docx, .jpg, .png ou .webp."
+  return "", "Formato não suportado. Envie um arquivo .pdf, .docx, .jpg ou .png."
 
 
-def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
+def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, int, str]:
+  """Retorna (linhas_validas, qtd_rejeitadas_sem_contato, mensagem_erro)."""
   api_key = ""
   try:
     if "gemini_api_key" in st.secrets:
@@ -718,35 +912,34 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
     pass
 
   if not api_key:
-    return [], (
+    return [], 0, (
         "Chave 'gemini_api_key' não configurada nos Secrets do Streamlit."
     )
 
   dados = arquivo_up.getvalue()
   if not dados:
-    return [], "A imagem enviada está vazia."
+    return [], 0, "A imagem enviada está vazia."
 
   nome = (arquivo_up.name or "").lower()
-  if nome.endswith(".png"):
-    mime_type = "image/png"
-  elif nome.endswith(".webp"):
-    mime_type = "image/webp"
-  else:
-    mime_type = "image/jpeg"
+  mime_type = "image/png" if nome.endswith(".png") else "image/jpeg"
 
   prompt = (
-      "Extraia TODOS os contatos, órgãos, setores, autoridades, telefones,"
-      " números de WhatsApp, ramais, e-mails e endereços visíveis nesta"
-      " imagem. Retorne EXCLUSIVAMENTE um JSON válido no formato de lista de"
-      " objetos, onde cada objeto tenha exatamente estas chaves:"
-      ' "Órgão / Instituição", "Cargo / Função", "Nome da Autoridade",'
-      ' "Telefone / WhatsApp", "E-mail Institucional", "Endereço / Local",'
-      ' "Observações". Regras importantes: 1) NUNCA deixe "Órgão /'
-      ' Instituição" vazio — se a imagem mostrar apenas o nome de uma pessoa'
-      " ou setor com telefone, repita o nome ou setor em"
-      ' "Órgão / Instituição". 2) Extraia todos os números de telefone'
-      ' exatamente como aparecem (com DDD, se houver). 3) Use string vazia ""'
-      " apenas para os demais campos não encontrados."
+      "Analise esta imagem e extraia CADA contato individual em um objeto"
+      " separado (um contato por item da lista). Retorne EXCLUSIVAMENTE um JSON"
+      " válido no formato de lista de objetos, onde cada objeto tenha"
+      ' exatamente estas chaves: "Órgão / Instituição", "Cargo / Função",'
+      ' "Nome da Autoridade", "Telefone / WhatsApp", "E-mail Institucional",'
+      ' "Endereço / Local", "Observações".\n'
+      "REGRAS OBRIGATÓRIAS:\n"
+      "1) Separe cada setor, pessoa ou órgão em um objeto próprio (nunca"
+      " misture contatos diferentes no mesmo objeto).\n"
+      "2) INCLUA APENAS contatos que possuam pelo menos um TELEFONE/WHATSAPP/"
+      "RAMAL ou um E-MAIL visível. IGNORE e NÃO retorne títulos, cabeçalhos"
+      " ou linhas sem telefone e sem e-mail.\n"
+      '3) NUNCA deixe "Órgão / Instituição" vazio — se houver apenas nome da'
+      ' pessoa ou setor, preencha "Órgão / Instituição" com ele.\n'
+      "4) Extraia os números exatamente como aparecem (com DDD, se houver).\n"
+      '5) Use string vazia "" para campos não encontrados.'
   )
 
   client = genai.Client(api_key=api_key)
@@ -795,17 +988,16 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
   if response is None:
     msg_final = str(ultimo_erro) if ultimo_erro else ""
     if "503" in msg_final or "UNAVAILABLE" in msg_final:
-      return [], (
-          "Os servidores da IA estão com alta demanda no momento (erro 503)."
-          " Aguarde 15 segundos e clique novamente em 'Preparar e Conferir"
-          " Lista'."
+      return [], 0, (
+          f"[{arquivo_up.name}] Servidores da IA com alta demanda (erro 503)."
+          " Aguarde 15 segundos e tente novamente."
       )
     if "429" in msg_final or "RESOURCE_EXHAUSTED" in msg_final:
-      return [], (
-          "Limite temporário de requisições da API do Gemini atingido (erro"
-          " 429). Aguarde cerca de 1 minuto e tente novamente."
+      return [], 0, (
+          f"[{arquivo_up.name}] Limite temporário da API do Gemini atingido"
+          " (erro 429). Aguarde 1 minuto e tente novamente."
       )
-    return [], f"Não foi possível ler a imagem no momento: {msg_final}"
+    return [], 0, f"[{arquivo_up.name}] Erro ao ler imagem: {msg_final}"
 
   texto_json = (response.text or "").strip()
   if texto_json.startswith("```"):
@@ -817,17 +1009,22 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
     itens = [itens]
 
   linhas = []
+  rejeitadas = 0
   for item in itens:
     if not isinstance(item, dict):
       continue
     vals = [limpar_valor(item.get(c, "")) for c in COLUNAS_OFICIAIS]
-    if any(vals):
-      vals = garantir_orgao_preenchido(vals)
-      linhas.append([True] + vals)
+    if not any(vals):
+      continue
+    if not tem_contato_valido(vals):
+      rejeitadas += 1
+      continue
+    vals = garantir_orgao_preenchido(vals)
+    linhas.append([True] + vals)
 
-  if not linhas:
-    return [], "Nenhum contato foi identificado nesta imagem."
-  return linhas, ""
+  if not linhas and rejeitadas == 0:
+    return [], 0, f"[{arquivo_up.name}] Nenhum contato com telefone ou e-mail encontrado."
+  return linhas, rejeitadas, ""
 
 
 def extrair_cargo_e_autoridade(trecho: str) -> tuple[str, str]:
@@ -945,7 +1142,8 @@ def separar_local_e_orgao(
   return orgao_base, cargo, autoridade, endereco_final, obs_final
 
 
-def organizar_e_limpar_lista(texto_bruto: str) -> list:
+def organizar_e_limpar_lista(texto_bruto: str) -> tuple[list, int]:
+  """Retorna (linhas_validas_com_contato, qtd_rejeitadas_sem_contato)."""
   linhas_raw = [l.strip() for l in texto_bruto.splitlines() if l.strip()]
   linhas_unidas = []
 
@@ -992,6 +1190,7 @@ def organizar_e_limpar_lista(texto_bruto: str) -> list:
       linhas_unidas.append(linha)
 
   novas_linhas = []
+  rejeitadas = 0
 
   for linha in linhas_unidas:
     emails = regex_email.findall(linha)
@@ -1005,11 +1204,15 @@ def organizar_e_limpar_lista(texto_bruto: str) -> list:
     orgao, cargo, autoridade, endereco, obs = separar_local_e_orgao(sem_tel)
 
     vals = [orgao, cargo, autoridade, tel_str, email_str, endereco, obs]
-    if any(vals):
-      vals = garantir_orgao_preenchido(vals)
-      novas_linhas.append([True] + vals)
+    if not any(vals):
+      continue
+    if not tem_contato_valido(vals):
+      rejeitadas += 1
+      continue
+    vals = garantir_orgao_preenchido(vals)
+    novas_linhas.append([True] + vals)
 
-  return novas_linhas
+  return novas_linhas, rejeitadas
 
 
 def verificar_duplicados(
@@ -1020,19 +1223,23 @@ def verificar_duplicados(
   duplicados = []
   for idx, r in linhas_df.iterrows():
     org_n = normalizar_busca(r.get("Órgão / Instituição", ""))
-    mail_n = normalizar_busca(r.get("E-mail Institucional", ""))
-    tel_n = re.sub(r"\D", "", str(r.get("Telefone / WhatsApp", "")))
+    mails_n = extrair_emails_normalizados(r.get("E-mail Institucional", ""))
+    tels_n = extrair_telefones_normalizados(r.get("Telefone / WhatsApp", ""))
 
     for _, ex in df_existente.iterrows():
       org_ex = normalizar_busca(ex.get("Órgão / Instituição", ""))
-      mail_ex = normalizar_busca(ex.get("E-mail Institucional", ""))
-      tel_ex = re.sub(r"\D", "", str(ex.get("Telefone / WhatsApp", "")))
+      mails_ex = extrair_emails_normalizados(ex.get("E-mail Institucional", ""))
+      tels_ex = extrair_telefones_normalizados(
+          ex.get("Telefone / WhatsApp", "")
+      )
 
       mesmo_org = bool(org_n and org_ex and org_n == org_ex)
-      mesmo_mail = bool(mail_n and mail_ex and mail_n in mail_ex)
-      mesmo_tel = bool(tel_n and tel_ex and len(tel_n) >= 8 and tel_n in tel_ex)
+      mesmo_mail = bool(mails_n and mails_ex and (mails_n & mails_ex))
+      mesmo_tel = bool(tels_n and tels_ex and (tels_n & tels_ex))
 
-      if (mesmo_org and (mesmo_mail or mesmo_tel)) or (mesmo_mail and mesmo_tel):
+      if (mesmo_org and (mesmo_mail or mesmo_tel)) or (
+          mesmo_mail and mesmo_tel
+      ):
         duplicados.append(
             f"Linha {idx + 1}: {r.get('Órgão / Instituição', '')}"
         )
@@ -1277,23 +1484,23 @@ with aba_consulta:
     st.info("Nenhum registro carregado no momento.")
 
 with aba_alimentador:
-  st.subheader("⚡ Téo — Triar Lista, PDF, Word ou Imagens e Gravar na Planilha")
+  st.subheader("⚡ Téo — Triar Lista, PDF, Word ou Múltiplas Imagens")
   if verificar_acesso_admin("alimentador"):
     st.markdown(
-        "Envie **uma ou várias Imagens (JPG/PNG/WEBP)**, arquivos **PDF** ou"
-        " **Word (.docx)** de uma vez, ou cole a lista bruta abaixo. O **Téo**"
-        " extrai todos os dados, organiza os campos e monta uma tabela editável"
-        " antes de gravar."
+        "Envie **várias imagens (JPG/PNG)**, **PDFs** ou **Word (.docx)** de"
+        " uma só vez, ou cole a lista bruta abaixo. O **Téo** separa cada"
+        " contato em uma linha própria e **aceita apenas registros com telefone"
+        " ou e-mail** (rejeitando automaticamente linhas vazias)."
     )
 
-    arquivos_doc = st.file_uploader(
-        "📎 Subir um ou vários arquivos (Imagens JPG/PNG/WEBP, PDF ou Word .docx):",
-        type=["pdf", "docx", "jpg", "jpeg", "png", "webp"],
+    arquivos_docs = st.file_uploader(
+        "📎 Subir arquivos PDF, Word (.docx) ou várias Imagens (JPG/PNG):",
+        type=["pdf", "docx", "jpg", "jpeg", "png"],
         accept_multiple_files=True,
         key="upload_doc_teo",
     )
     texto_entrada = st.text_area(
-        "Ou cole sua lista aqui (também serve para revisar o texto extraído):",
+        "Ou cole sua lista aqui (também serve para revisar ou complementar):",
         height=180,
         key="texto_bruto_teo",
     )
@@ -1302,54 +1509,53 @@ with aba_alimentador:
       try:
         linhas_preparadas = []
         texto_combinado = []
+        total_rejeitados_vazios = 0
         avisos_arquivos = []
 
-        if arquivos_doc:
-          total_arqs = len(arquivos_doc)
-          barra_prog = st.progress(0) if total_arqs > 1 else None
-          status_box = st.empty()
-
-          for idx_arq, arq_atual in enumerate(arquivos_doc, start=1):
-            nome_orig = arq_atual.name or f"arquivo_{idx_arq}"
-            nome_up = nome_orig.lower()
-
-            if nome_up.endswith((".jpg", ".jpeg", ".png", ".webp")):
-              status_box.info(
-                  f"🤖 Téo (Gemini) lendo imagem {idx_arq} de {total_arqs}:"
-                  f" **{nome_orig}**..."
-              )
-              linhas_img, erro_img = extrair_contatos_imagem_gemini(arq_atual)
+        if arquivos_docs:
+          progresso = st.progress(0)
+          total_arqs = len(arquivos_docs)
+          for idx_arq, arq_item in enumerate(arquivos_docs, start=1):
+            nome_up = (arq_item.name or "").lower()
+            if nome_up.endswith((".jpg", ".jpeg", ".png")):
+              with st.spinner(
+                  f"🤖 Téo (Gemini) lendo imagem {idx_arq}/{total_arqs}:"
+                  f" {arq_item.name}..."
+              ):
+                linhas_img, rej_img, erro_img = extrair_contatos_imagem_gemini(
+                    arq_item
+                )
+              total_rejeitados_vazios += rej_img
               if erro_img:
-                avisos_arquivos.append(f"**{nome_orig}**: {erro_img}")
+                avisos_arquivos.append(erro_img)
               else:
                 linhas_preparadas.extend(linhas_img)
             else:
-              status_box.info(
-                  f"📄 Lendo documento {idx_arq} de {total_arqs}:"
-                  f" **{nome_orig}**..."
-              )
-              texto_arq, erro_arq = extrair_texto_arquivo_enviado(arq_atual)
+              texto_arq, erro_arq = extrair_texto_arquivo_enviado(arq_item)
               if erro_arq:
-                avisos_arquivos.append(f"**{nome_orig}**: {erro_arq}")
+                avisos_arquivos.append(f"[{arq_item.name}] {erro_arq}")
               elif texto_arq.strip():
                 texto_combinado.append(texto_arq)
-
-            if barra_prog is not None:
-              barra_prog.progress(idx_arq / total_arqs)
-
-          status_box.empty()
-          if barra_prog is not None:
-            barra_prog.empty()
-
-        for aviso in avisos_arquivos:
-          st.warning(f"⚠️ {aviso}")
+            progresso.progress(idx_arq / total_arqs)
+          progresso.empty()
 
         if texto_entrada and texto_entrada.strip():
           texto_combinado.append(texto_entrada.strip())
 
         texto_final = "\n".join(texto_combinado).strip()
         if texto_final:
-          linhas_preparadas.extend(organizar_e_limpar_lista(texto_final))
+          linhas_txt, rej_txt = organizar_e_limpar_lista(texto_final)
+          linhas_preparadas.extend(linhas_txt)
+          total_rejeitados_vazios += rej_txt
+
+        for av in avisos_arquivos:
+          st.warning(av)
+
+        if total_rejeitados_vazios > 0:
+          st.info(
+              f"🚫 {total_rejeitados_vazios} linha(s) sem telefone e sem e-mail"
+              " foram rejeitadas automaticamente."
+          )
 
         if linhas_preparadas:
           df_prev = pd.DataFrame(
@@ -1357,15 +1563,15 @@ with aba_alimentador:
               columns=["Gravar?"] + COLUNAS_OFICIAIS,
           )
           st.session_state["teo_previa_df"] = df_prev
-        elif not arquivos_doc and not texto_final:
+        elif not arquivos_docs and not texto_final:
           st.warning(
-              "Envie um ou mais arquivos (Imagens/PDF/Word) ou cole uma lista"
+              "Envie um ou mais arquivos (PDF/Word/Imagens) ou cole uma lista"
               " antes de clicar no botão."
           )
-        elif not avisos_arquivos:
+        else:
           st.warning(
-              "Não foi possível identificar registros válidos no conteúdo"
-              " informado."
+              "Nenhum contato válido (com telefone ou e-mail) foi encontrado no"
+              " conteúdo enviado."
           )
       except Exception as e:
         st.error(f"Erro ao processar entrada: {type(e).__name__}: {e}")
@@ -1384,9 +1590,8 @@ with aba_alimentador:
         )
 
       st.markdown(
-          f"**Pré-visualização editável** ({len(st.session_state['teo_previa_df'])}"
-          " contato(s) encontrado(s) — você pode ajustar qualquer campo ou"
-          " desmarcar `Gravar?` antes de salvar):"
+          "**Pré-visualização editável** (cada contato em sua própria linha —"
+          " apenas linhas com telefone ou e-mail serão gravadas):"
       )
       df_editado = st.data_editor(
           st.session_state["teo_previa_df"],
@@ -1400,17 +1605,25 @@ with aba_alimentador:
         with st.spinner("Gravando registros selecionados no Google Sheets..."):
           try:
             linhas_para_gravar = []
+            ignoradas_sem_contato = 0
             for _, r in df_editado.iterrows():
               if bool(r.get("Gravar?", True)):
                 linha_vals = [
                     limpar_valor(r.get(c, "")) for c in COLUNAS_OFICIAIS
                 ]
-                if any(linha_vals):
-                  linha_vals = garantir_orgao_preenchido(linha_vals)
-                  linhas_para_gravar.append(linha_vals)
+                if not any(linha_vals):
+                  continue
+                if not tem_contato_valido(linha_vals):
+                  ignoradas_sem_contato += 1
+                  continue
+                linha_vals = garantir_orgao_preenchido(linha_vals)
+                linhas_para_gravar.append(linha_vals)
 
             if not linhas_para_gravar:
-              st.warning("Nenhuma linha marcada para gravação.")
+              st.warning(
+                  "Nenhuma linha válida com telefone ou e-mail marcada para"
+                  " gravação."
+              )
             else:
               aba_sheet = conectar_planilha()
               aba_sheet.append_rows(
@@ -1421,9 +1634,15 @@ with aba_alimentador:
               )
               st.cache_data.clear()
               del st.session_state["teo_previa_df"]
+              extra_msg = (
+                  f" ({ignoradas_sem_contato} linha(s) vazia(s) sem tel/e-mail"
+                  " rejeitada(s))"
+                  if ignoradas_sem_contato > 0
+                  else ""
+              )
               st.session_state["teo_msg_sucesso"] = (
                   f"✅ Pronto! {len(linhas_para_gravar)} registro(s) gravado(s)"
-                  " na planilha e já disponíveis na aba de consulta!"
+                  f" na planilha{extra_msg} e já disponíveis na consulta!"
               )
               st.rerun()
           except Exception as e:
@@ -1546,80 +1765,44 @@ with aba_editar:
 
       with sub_duplicados:
         st.markdown(
-            "Rastreia apenas contatos **100% idênticos** (mesmo órgão, cargo,"
-            " autoridade, telefone, e-mail e endereço). O modo automático"
-            " mantém sempre o **1º registro** de cada grupo e exclui as cópias"
-            " extras em lote."
+            "O **Téo** analisa a planilha separando em dois grupos:\n"
+            "1. **🧹 Duplicados Seguros:** mantém sempre o registro **mais"
+            " completo** (com telefone + e-mail) e marca para exclusão apenas"
+            " cópias **vazias**, **incompletas** ou **com o mesmo número/"
+            "e-mail**.\n"
+            "2. **⚠️ Análise Manual:** contatos com o **mesmo nome, mas"
+            " telefones ou e-mails diferentes** (nunca são excluídos"
+            " automaticamente — você analisa e escolhe)."
         )
 
-        st.markdown("### ⚡ Varredura e Limpeza Automática")
-        confirmar_auto = st.checkbox(
-            "Autorizo o Téo a varrer a planilha agora e excluir automaticamente"
-            " todas as cópias idênticas (mantendo o 1º registro de cada).",
-            key="conf_auto_dup",
-        )
-        if st.button(
-            "🧹 Varrer e Excluir Duplicados Automaticamente",
-            type="primary",
-            disabled=not confirmar_auto,
-        ):
-          with st.spinner("Varrendo a base e excluindo contatos idênticos..."):
-            try:
-              df_auto = rastrear_duplicados_na_base(df_base)
-              if df_auto.empty:
-                st.success(
-                    "✅ Nenhum contato idêntico encontrado! A planilha já está"
-                    " limpa."
-                )
-              else:
-                linhas_auto_apagar = [
-                    int(r["Linha Planilha"])
-                    for _, r in df_auto.iterrows()
-                    if bool(r.get("Apagar?", False))
-                ]
-                if not linhas_auto_apagar:
-                  st.info("Nenhuma cópia extra identificada para exclusão.")
-                else:
-                  aba_sheet = conectar_planilha()
-                  excluir_linhas_planilha(aba_sheet, linhas_auto_apagar)
-                  st.cache_data.clear()
-                  if "teo_duplicados_df" in st.session_state:
-                    del st.session_state["teo_duplicados_df"]
-                  st.session_state["teo_msg_sucesso"] = (
-                      f"🧹 Limpeza automática concluída!"
-                      f" {len(linhas_auto_apagar)} contato(s) idêntico(s)"
-                      " excluído(s) da planilha."
-                  )
-                  st.rerun()
-            except Exception as e:
-              st.error(
-                  f"Erro na limpeza automática: {type(e).__name__}: {e}"
-              )
-              st.code(traceback.format_exc(), language="text")
+        if st.button("🔎 1. Varrer e Analisar Duplicados na Planilha", type="primary"):
+          df_seg, df_rev = rastrear_duplicados_inteligente(df_base)
+          st.session_state["teo_dup_seguros_df"] = df_seg
+          st.session_state["teo_dup_revisao_df"] = df_rev
 
-        st.markdown("---")
-        st.markdown("### 🔎 Revisão Manual (opcional)")
-        if st.button("🔎 Apenas Rastrear e Mostrar Tabela"):
-          st.session_state["teo_duplicados_df"] = rastrear_duplicados_na_base(
-              df_base
-          )
+        if "teo_dup_seguros_df" in st.session_state:
+          df_seg = st.session_state["teo_dup_seguros_df"]
+          df_rev = st.session_state.get("teo_dup_revisao_df", pd.DataFrame())
 
-        if "teo_duplicados_df" in st.session_state:
-          df_dup = st.session_state["teo_duplicados_df"]
-          if df_dup.empty:
+          st.markdown("---")
+          st.markdown("### 🧹 1. Duplicados Seguros (Idênticos, Vazios ou Incompletos)")
+          if df_seg.empty:
             st.success(
-                "✅ Nenhum contato idêntico encontrado. A base já está enxuta!"
+                "✅ Nenhum duplicado exato ou cópia vazia encontrada!"
             )
           else:
-            st.warning(
-                f"⚠️ Foram encontradas {len(df_dup)} linhas em grupos de"
-                " contatos idênticos."
+            qtd_sugerida = int(df_seg["Apagar?"].sum())
+            st.info(
+                f"Encontradas **{qtd_sugerida}** cópia(s) segura(s) para"
+                " exclusão (cópias vazias/incompletas ou com mesmo número)."
+                " Revise a tabela abaixo se quiser ajustar antes de excluir:"
             )
-            df_dup_edit = st.data_editor(
-                df_dup,
+            df_seg_edit = st.data_editor(
+                df_seg,
                 use_container_width=True,
                 hide_index=True,
                 disabled=[
+                    "Motivo",
                     "Grupo",
                     "Linha Planilha",
                     "Órgão / Instituição",
@@ -1628,40 +1811,111 @@ with aba_editar:
                     "E-mail Institucional",
                     "Endereço / Local",
                 ],
-                key="editor_duplicados_teo",
+                key="editor_dup_seguros_teo",
             )
 
-            confirmar_lote = st.checkbox(
-                "Confirmo que desejo excluir da planilha todas as linhas"
-                " marcadas como Apagar?.",
-                key="conf_lote_dup",
+            confirmar_seguros = st.checkbox(
+                "Confirmo a exclusão das cópias marcadas em 'Apagar?' na"
+                " tabela de Duplicados Seguros acima.",
+                key="conf_seguros_dup",
             )
             if st.button(
-                "🗑️ Apagar Duplicados Marcados",
-                disabled=not confirmar_lote,
+                "🗑️ Excluir Duplicados Seguros Marcados",
+                type="primary",
+                disabled=not confirmar_seguros,
             ):
               linhas_apagar = [
                   int(r["Linha Planilha"])
-                  for _, r in df_dup_edit.iterrows()
+                  for _, r in df_seg_edit.iterrows()
                   if bool(r.get("Apagar?", False))
               ]
               if not linhas_apagar:
                 st.warning("Nenhuma linha marcada em Apagar?.")
               else:
-                with st.spinner("Removendo registros idênticos da planilha..."):
+                with st.spinner("Removendo cópias duplicadas da planilha..."):
                   try:
                     aba_sheet = conectar_planilha()
                     excluir_linhas_planilha(aba_sheet, linhas_apagar)
                     st.cache_data.clear()
-                    del st.session_state["teo_duplicados_df"]
+                    del st.session_state["teo_dup_seguros_df"]
+                    if "teo_dup_revisao_df" in st.session_state:
+                      del st.session_state["teo_dup_revisao_df"]
                     st.session_state["teo_msg_sucesso"] = (
-                        f"🗑️ {len(linhas_apagar)} linha(s) idêntica(s)"
-                        " removida(s) da planilha!"
+                        f"🧹 Limpeza concluída! {len(linhas_apagar)} cópia(s)"
+                        " duplicada(s)/vazia(s) excluída(s) da planilha."
                     )
                     st.rerun()
                   except Exception as e:
                     st.error(
                         f"Erro ao apagar duplicados: {type(e).__name__}: {e}"
+                    )
+                    st.code(traceback.format_exc(), language="text")
+
+          st.markdown("---")
+          st.markdown(
+              "### ⚠️ 2. Análise Manual (Mesmo Nome com Números Diferentes ou"
+              " Sem Contato)"
+          )
+          if df_rev.empty:
+            st.success(
+                "✅ Nenhum conflito de mesmo nome com telefones diferentes!"
+            )
+          else:
+            st.warning(
+                "Estes contatos **NÃO** são apagados automaticamente porque"
+                " têm telefones/e-mails diferentes (ou estão sem contato"
+                " isolados). Marque manualmente em **Apagar?** apenas os que"
+                " você realmente quiser excluir:"
+            )
+            df_rev_edit = st.data_editor(
+                df_rev,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[
+                    "Motivo",
+                    "Grupo",
+                    "Linha Planilha",
+                    "Órgão / Instituição",
+                    "Nome da Autoridade",
+                    "Telefone / WhatsApp",
+                    "E-mail Institucional",
+                    "Endereço / Local",
+                ],
+                key="editor_dup_revisao_teo",
+            )
+
+            confirmar_revisao = st.checkbox(
+                "Revisei os números/e-mails acima e confirmo a exclusão apenas"
+                " das linhas que marquei em 'Apagar?'.",
+                key="conf_revisao_dup",
+            )
+            if st.button(
+                "🗑️ Excluir Itens Selecionados da Análise Manual",
+                disabled=not confirmar_revisao,
+            ):
+              linhas_rev_apagar = [
+                  int(r["Linha Planilha"])
+                  for _, r in df_rev_edit.iterrows()
+                  if bool(r.get("Apagar?", False))
+              ]
+              if not linhas_rev_apagar:
+                st.warning("Nenhuma linha marcada em Apagar? na análise manual.")
+              else:
+                with st.spinner("Excluindo registros selecionados..."):
+                  try:
+                    aba_sheet = conectar_planilha()
+                    excluir_linhas_planilha(aba_sheet, linhas_rev_apagar)
+                    st.cache_data.clear()
+                    del st.session_state["teo_dup_seguros_df"]
+                    del st.session_state["teo_dup_revisao_df"]
+                    st.session_state["teo_msg_sucesso"] = (
+                        f"🗑️ {len(linhas_rev_apagar)} registro(s) da análise"
+                        " manual excluído(s) da planilha!"
+                    )
+                    st.rerun()
+                  except Exception as e:
+                    st.error(
+                        f"Erro ao excluir selecionados: {type(e).__name__}: {e}"
                     )
                     st.code(traceback.format_exc(), language="text")
 
