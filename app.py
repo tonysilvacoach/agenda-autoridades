@@ -396,7 +396,6 @@ def garantir_orgao_preenchido(linha_vals: list[str]) -> list[str]:
   """Garante que a coluna A (Órgão / Instituição) nunca fique vazia ao salvar."""
   vals = [limpar_valor(v) for v in linha_vals]
   if not vals[0]:
-    # Usa Autoridade, Cargo, Telefone, E-mail ou Endereço como identificação principal
     for candidato in (vals[2], vals[1], vals[3], vals[4], vals[5]):
       if candidato:
         vals[0] = candidato
@@ -707,7 +706,7 @@ def extrair_texto_arquivo_enviado(arquivo_up) -> tuple[str, str]:
         "Arquivos antigos '.doc' não são suportados diretamente. Salve como"
         " '.docx' ou '.pdf' e envie novamente."
     )
-  return "", "Formato não suportado. Envie um arquivo .pdf, .docx, .jpg ou .png."
+  return "", "Formato não suportado. Envie arquivos .pdf, .docx, .jpg, .png ou .webp."
 
 
 def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
@@ -728,7 +727,12 @@ def extrair_contatos_imagem_gemini(arquivo_up) -> tuple[list, str]:
     return [], "A imagem enviada está vazia."
 
   nome = (arquivo_up.name or "").lower()
-  mime_type = "image/png" if nome.endswith(".png") else "image/jpeg"
+  if nome.endswith(".png"):
+    mime_type = "image/png"
+  elif nome.endswith(".webp"):
+    mime_type = "image/webp"
+  else:
+    mime_type = "image/jpeg"
 
   prompt = (
       "Extraia TODOS os contatos, órgãos, setores, autoridades, telefones,"
@@ -1273,17 +1277,19 @@ with aba_consulta:
     st.info("Nenhum registro carregado no momento.")
 
 with aba_alimentador:
-  st.subheader("⚡ Téo — Triar Lista, PDF, Word ou Imagem e Gravar na Planilha")
+  st.subheader("⚡ Téo — Triar Lista, PDF, Word ou Imagens e Gravar na Planilha")
   if verificar_acesso_admin("alimentador"):
     st.markdown(
-        "Envie um arquivo **PDF**, **Word (.docx)** ou **Imagem (JPG/PNG)**,"
-        " ou cole a lista bruta abaixo. O **Téo** extrai os dados, organiza os"
-        " campos e monta uma tabela editável antes de gravar."
+        "Envie **uma ou várias Imagens (JPG/PNG/WEBP)**, arquivos **PDF** ou"
+        " **Word (.docx)** de uma vez, ou cole a lista bruta abaixo. O **Téo**"
+        " extrai todos os dados, organiza os campos e monta uma tabela editável"
+        " antes de gravar."
     )
 
-    arquivo_doc = st.file_uploader(
-        "📎 Subir arquivo PDF, Word (.docx) ou Imagem (JPG/PNG):",
-        type=["pdf", "docx", "jpg", "jpeg", "png"],
+    arquivos_doc = st.file_uploader(
+        "📎 Subir um ou vários arquivos (Imagens JPG/PNG/WEBP, PDF ou Word .docx):",
+        type=["pdf", "docx", "jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True,
         key="upload_doc_teo",
     )
     texto_entrada = st.text_area(
@@ -1296,22 +1302,47 @@ with aba_alimentador:
       try:
         linhas_preparadas = []
         texto_combinado = []
+        avisos_arquivos = []
 
-        if arquivo_doc is not None:
-          nome_up = (arquivo_doc.name or "").lower()
-          if nome_up.endswith((".jpg", ".jpeg", ".png")):
-            with st.spinner("🤖 Téo (Gemini) lendo contatos da imagem..."):
-              linhas_img, erro_img = extrair_contatos_imagem_gemini(arquivo_doc)
-            if erro_img:
-              st.warning(erro_img)
+        if arquivos_doc:
+          total_arqs = len(arquivos_doc)
+          barra_prog = st.progress(0) if total_arqs > 1 else None
+          status_box = st.empty()
+
+          for idx_arq, arq_atual in enumerate(arquivos_doc, start=1):
+            nome_orig = arq_atual.name or f"arquivo_{idx_arq}"
+            nome_up = nome_orig.lower()
+
+            if nome_up.endswith((".jpg", ".jpeg", ".png", ".webp")):
+              status_box.info(
+                  f"🤖 Téo (Gemini) lendo imagem {idx_arq} de {total_arqs}:"
+                  f" **{nome_orig}**..."
+              )
+              linhas_img, erro_img = extrair_contatos_imagem_gemini(arq_atual)
+              if erro_img:
+                avisos_arquivos.append(f"**{nome_orig}**: {erro_img}")
+              else:
+                linhas_preparadas.extend(linhas_img)
             else:
-              linhas_preparadas.extend(linhas_img)
-          else:
-            texto_arq, erro_arq = extrair_texto_arquivo_enviado(arquivo_doc)
-            if erro_arq:
-              st.warning(erro_arq)
-            elif texto_arq.strip():
-              texto_combinado.append(texto_arq)
+              status_box.info(
+                  f"📄 Lendo documento {idx_arq} de {total_arqs}:"
+                  f" **{nome_orig}**..."
+              )
+              texto_arq, erro_arq = extrair_texto_arquivo_enviado(arq_atual)
+              if erro_arq:
+                avisos_arquivos.append(f"**{nome_orig}**: {erro_arq}")
+              elif texto_arq.strip():
+                texto_combinado.append(texto_arq)
+
+            if barra_prog is not None:
+              barra_prog.progress(idx_arq / total_arqs)
+
+          status_box.empty()
+          if barra_prog is not None:
+            barra_prog.empty()
+
+        for aviso in avisos_arquivos:
+          st.warning(f"⚠️ {aviso}")
 
         if texto_entrada and texto_entrada.strip():
           texto_combinado.append(texto_entrada.strip())
@@ -1326,10 +1357,15 @@ with aba_alimentador:
               columns=["Gravar?"] + COLUNAS_OFICIAIS,
           )
           st.session_state["teo_previa_df"] = df_prev
-        elif arquivo_doc is None and not texto_final:
+        elif not arquivos_doc and not texto_final:
           st.warning(
-              "Envie um arquivo PDF/Word/Imagem ou cole uma lista antes de"
-              " clicar no botão."
+              "Envie um ou mais arquivos (Imagens/PDF/Word) ou cole uma lista"
+              " antes de clicar no botão."
+          )
+        elif not avisos_arquivos:
+          st.warning(
+              "Não foi possível identificar registros válidos no conteúdo"
+              " informado."
           )
       except Exception as e:
         st.error(f"Erro ao processar entrada: {type(e).__name__}: {e}")
@@ -1348,7 +1384,8 @@ with aba_alimentador:
         )
 
       st.markdown(
-          "**Pré-visualização editável** (você pode ajustar qualquer campo ou"
+          f"**Pré-visualização editável** ({len(st.session_state['teo_previa_df'])}"
+          " contato(s) encontrado(s) — você pode ajustar qualquer campo ou"
           " desmarcar `Gravar?` antes de salvar):"
       )
       df_editado = st.data_editor(
